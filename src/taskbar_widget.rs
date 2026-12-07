@@ -4,7 +4,9 @@ use std::time::Instant;
 use arrayvec::ArrayString;
 
 use crate::app_tracker::FlyoutAppSlot;
-use crate::config::{AppConfig, WidgetColorStyle, WidgetLayout};
+use crate::config::{
+    AppConfig, SpeedRowOrder, TaskbarFont, TaskbarFontWeight, WidgetColorStyle, WidgetLayout,
+};
 use crate::telemetry::{TelemetrySample, format_bytes_stack, format_rate_stack};
 
 /// Lightweight stack-friendly snapshot read by the taskbar pill and hover flyout.
@@ -28,10 +30,10 @@ mod win_widget {
     use windows_sys::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
         BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, FF_SWISS,
-        FW_MEDIUM, FW_SEMIBOLD, GdiFlush, GetDC, GetMonitorInfoW, GetTextExtentPoint32W,
-        HBITMAP, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-        OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, FF_DONTCARE,
+        GdiFlush, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_TT_PRECIS, ReleaseDC,
+        SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Registry::{
@@ -110,6 +112,8 @@ mod win_widget {
         height: i32,
         dpi: u32,
         font_size_px: u8,
+        font_family: TaskbarFont,
+        font_weight: TaskbarFontWeight,
     }
 
     impl LayeredSurface {
@@ -127,6 +131,8 @@ mod win_widget {
                 height: 0,
                 dpi: 0,
                 font_size_px: 0,
+                font_family: TaskbarFont::SegoeUi,
+                font_weight: TaskbarFontWeight::Regular,
             }
         }
 
@@ -170,9 +176,17 @@ mod win_widget {
             self.font_size_px = 0;
         }
 
-        fn ensure_fonts(&mut self, dpi: u32, font_size_px: u8) {
+        fn ensure_fonts(
+            &mut self,
+            dpi: u32,
+            font_size_px: u8,
+            font_family: TaskbarFont,
+            font_weight: TaskbarFontWeight,
+        ) {
             if self.dpi == dpi
                 && self.font_size_px == font_size_px
+                && self.font_family == font_family
+                && self.font_weight == font_weight
                 && !self.font_bold.is_null()
                 && !self.font_regular.is_null()
             {
@@ -180,17 +194,20 @@ mod win_widget {
             }
             self.release_fonts();
             let px_height = -mul_div(font_size_px as i32, dpi as i32, 96);
-            let face: [u16; 9] = [
-                b'S' as u16, b'e' as u16, b'g' as u16, b'o' as u16, b'e' as u16, b' ' as u16,
-                b'U' as u16, b'I' as u16, 0,
-            ];
+            let mut face = [0_u16; 32];
+            let face_len = encode_stack_str(&mut face, font_family.face_name());
+            if face_len < face.len() {
+                face[face_len] = 0;
+            } else {
+                face[face.len() - 1] = 0;
+            }
             unsafe {
                 self.font_bold = CreateFontW(
                     px_height,
                     0,
                     0,
                     0,
-                    FW_SEMIBOLD as i32,
+                    font_weight.gdi_weight(),
                     0,
                     0,
                     0,
@@ -198,7 +215,7 @@ mod win_widget {
                     OUT_TT_PRECIS as u32,
                     CLIP_DEFAULT_PRECIS as u32,
                     ANTIALIASED_QUALITY as u32,
-                    (DEFAULT_PITCH as u32) | (FF_SWISS as u32),
+                    (DEFAULT_PITCH as u32) | (FF_DONTCARE as u32),
                     face.as_ptr(),
                 );
                 self.font_regular = CreateFontW(
@@ -206,7 +223,7 @@ mod win_widget {
                     0,
                     0,
                     0,
-                    FW_MEDIUM as i32,
+                    font_weight.label_gdi_weight(),
                     0,
                     0,
                     0,
@@ -214,12 +231,14 @@ mod win_widget {
                     OUT_TT_PRECIS as u32,
                     CLIP_DEFAULT_PRECIS as u32,
                     ANTIALIASED_QUALITY as u32,
-                    (DEFAULT_PITCH as u32) | (FF_SWISS as u32),
+                    (DEFAULT_PITCH as u32) | (FF_DONTCARE as u32),
                     face.as_ptr(),
                 );
             }
             self.dpi = dpi;
             self.font_size_px = font_size_px;
+            self.font_family = font_family;
+            self.font_weight = font_weight;
         }
 
         fn ensure_size(&mut self, width: i32, height: i32) -> bool {
@@ -324,6 +343,35 @@ mod win_widget {
                 SelectObject(self.mask_dc, old);
                 (sz.cx, sz.cy)
             }
+        }
+
+        fn truncate_utf16_to_width(
+            &self,
+            text: &str,
+            bold: bool,
+            max_px: i32,
+            out: &mut [u16; 96],
+        ) -> usize {
+            let len = encode_stack_str(out, text);
+            let (tw, _) = self.measure_utf16(&out[..len], bold);
+            if tw <= max_px || len <= 1 {
+                return len;
+            }
+            let mut trim = len.min(out.len() - 1);
+            while trim > 0 {
+                if (0xD800..=0xDBFF).contains(&out[trim - 1]) {
+                    trim -= 1;
+                    continue;
+                }
+                out[trim] = 0x2026; // Unicode ellipsis
+                let (ew, _) = self.measure_utf16(&out[..trim + 1], bold);
+                if ew <= max_px {
+                    return trim + 1;
+                }
+                trim -= 1;
+            }
+            out[0] = 0x2026;
+            1
         }
 
         fn draw_text_run(
@@ -649,7 +697,7 @@ mod win_widget {
                 }
             }
 
-            let scale_w = mul_div(308, dpi as i32, 96);
+            let scale_w = mul_div(328, dpi as i32, 96);
             let pad = mul_div(14, dpi as i32, 96);
             let line_h = mul_div(18, dpi as i32, 96);
             let row_gap = mul_div(6, dpi as i32, 96);
@@ -667,7 +715,12 @@ mod win_widget {
             }
             total_h += app_rows as i32 * (line_h + mul_div(4, dpi as i32, 96));
 
-            self.surface.ensure_fonts(dpi, 12);
+            self.surface.ensure_fonts(
+                dpi,
+                12,
+                snap.config.font_family,
+                TaskbarFontWeight::Medium,
+            );
             if !self.surface.ensure_size(scale_w, total_h) {
                 return;
             }
@@ -683,7 +736,7 @@ mod win_widget {
             let mut cur_y = pad;
             let mut wbuf = [0_u16; 96];
 
-            // Header: NetFlash + Today RX / TX
+            // Header: NetFlash + Today transfer totals
             let hdr_len = encode_stack_str(&mut wbuf, "NetFlash");
             self.surface
                 .draw_text_run(pad, cur_y, &wbuf[..hdr_len], true, primary_rgb);
@@ -691,16 +744,24 @@ mod win_widget {
             let today_rx_s = format_bytes_stack(snap.today_rx_bytes);
             let today_tx_s = format_bytes_stack(snap.today_tx_bytes);
             let mut today_line = ArrayString::<64>::new();
-            let _ = write!(
-                today_line,
-                "Today \u{2193} {}  \u{2191} {}",
-                today_rx_s.as_str(),
-                today_tx_s.as_str()
-            );
+            let _ = match snap.config.speed_order {
+                SpeedRowOrder::UploadTop => write!(
+                    today_line,
+                    "Today \u{2191} {}  \u{2193} {}",
+                    today_tx_s.as_str(),
+                    today_rx_s.as_str()
+                ),
+                SpeedRowOrder::DownloadTop => write!(
+                    today_line,
+                    "Today \u{2193} {}  \u{2191} {}",
+                    today_rx_s.as_str(),
+                    today_tx_s.as_str()
+                ),
+            };
             let today_len = encode_stack_str(&mut wbuf, today_line.as_str());
             let (tw, _) = self.surface.measure_utf16(&wbuf[..today_len], false);
             self.surface.draw_text_run(
-                (scale_w - pad - tw).max(pad),
+                (scale_w - pad - tw).max(pad + mul_div(72, dpi as i32, 96)),
                 cur_y,
                 &wbuf[..today_len],
                 false,
@@ -773,9 +834,15 @@ mod win_widget {
                     .draw_text_run(pad, cur_y, &wbuf[..msg_len], false, muted_rgb);
             } else {
                 let unit = snap.config.rate_unit;
+                let max_name_w = mul_div(126, dpi as i32, 96);
+                let col_gap = mul_div(12, dpi as i32, 96);
+                let max_stats_w = (scale_w - pad * 2 - max_name_w - col_gap).max(mul_div(80, dpi as i32, 96));
+
                 for i in 0..snap.top_app_count.min(4) {
                     let app = &snap.top_apps[i];
-                    let nlen = encode_stack_str(&mut wbuf, app.name.as_str());
+                    let nlen =
+                        self.surface
+                            .truncate_utf16_to_width(app.name.as_str(), false, max_name_w, &mut wbuf);
                     self.surface
                         .draw_text_run(pad, cur_y, &wbuf[..nlen], false, primary_rgb);
 
@@ -784,25 +851,57 @@ mod win_widget {
                     let tot_s = format_bytes_stack(app.total_bytes);
                     let mut stats_str = ArrayString::<64>::new();
                     if app.rx_bps > 0 || app.tx_bps > 0 {
-                        let _ = write!(
-                            stats_str,
-                            "\u{2193}{} \u{2191}{}  \u{2022}  {}",
-                            rx_s.as_str(),
-                            tx_s.as_str(),
-                            tot_s.as_str()
-                        );
+                        let _ = match snap.config.speed_order {
+                            SpeedRowOrder::UploadTop => write!(
+                                stats_str,
+                                "\u{2191}{} \u{2193}{}  \u{2022}  {}",
+                                tx_s.as_str(),
+                                rx_s.as_str(),
+                                tot_s.as_str()
+                            ),
+                            SpeedRowOrder::DownloadTop => write!(
+                                stats_str,
+                                "\u{2193}{} \u{2191}{}  \u{2022}  {}",
+                                rx_s.as_str(),
+                                tx_s.as_str(),
+                                tot_s.as_str()
+                            ),
+                        };
                     } else {
                         let _ = write!(stats_str, "{}", tot_s.as_str());
                     }
-                    let slen = encode_stack_str(&mut wbuf, stats_str.as_str());
-                    let (sw, _) = self.surface.measure_utf16(&wbuf[..slen], false);
-                    self.surface.draw_text_run(
-                        (scale_w - pad - sw).max(pad),
-                        cur_y,
-                        &wbuf[..slen],
-                        false,
-                        muted_rgb,
-                    );
+                    let mut slen = encode_stack_str(&mut wbuf, stats_str.as_str());
+                    let (mut sw, _) = self.surface.measure_utf16(&wbuf[..slen], false);
+                    if sw > max_stats_w && (app.rx_bps > 0 || app.tx_bps > 0) {
+                        stats_str.clear();
+                        let _ = match snap.config.speed_order {
+                            SpeedRowOrder::UploadTop => {
+                                write!(stats_str, "\u{2191}{} \u{2193}{}", tx_s.as_str(), rx_s.as_str())
+                            }
+                            SpeedRowOrder::DownloadTop => {
+                                write!(stats_str, "\u{2193}{} \u{2191}{}", rx_s.as_str(), tx_s.as_str())
+                            }
+                        };
+                        slen = self.surface.truncate_utf16_to_width(
+                            stats_str.as_str(),
+                            false,
+                            max_stats_w,
+                            &mut wbuf,
+                        );
+                        sw = self.surface.measure_utf16(&wbuf[..slen], false).0;
+                    } else if sw > max_stats_w {
+                        slen = self.surface.truncate_utf16_to_width(
+                            stats_str.as_str(),
+                            false,
+                            max_stats_w,
+                            &mut wbuf,
+                        );
+                        sw = self.surface.measure_utf16(&wbuf[..slen], false).0;
+                    }
+
+                    let stats_x = (scale_w - pad - sw).max(pad + max_name_w + col_gap);
+                    self.surface
+                        .draw_text_run(stats_x, cur_y, &wbuf[..slen], false, muted_rgb);
 
                     cur_y += line_h + mul_div(4, dpi as i32, 96);
                 }
@@ -920,7 +1019,8 @@ mod win_widget {
             }
 
             let dpi = window_dpi(hwnd);
-            self.surface.ensure_fonts(dpi, cfg.font_size_px);
+            self.surface
+                .ensure_fonts(dpi, cfg.font_size_px, cfg.font_family, cfg.font_weight);
 
             let rx_rate = format_rate_stack(sample.rx_bps, cfg.rate_unit);
             let tx_rate = format_rate_stack(sample.tx_bps, cfg.rate_unit);
@@ -1150,35 +1250,70 @@ mod win_widget {
                     let y_bot = y_top + line_h + row_gap;
 
                     if cfg.show_network {
-                        let aw = self.surface.draw_text_run(
-                            draw_x,
-                            y_top,
-                            &down_arrow_w[..down_arrow_len],
-                            false,
-                            rx_arrow_rgb,
-                        );
-                        self.surface.draw_text_run(
-                            draw_x + aw,
-                            y_top,
-                            &rx_val_w[..rx_val_len],
-                            true,
-                            rx_val_rgb,
-                        );
+                        match cfg.speed_order {
+                            SpeedRowOrder::UploadTop => {
+                                let aw = self.surface.draw_text_run(
+                                    draw_x,
+                                    y_top,
+                                    &up_arrow_w[..up_arrow_len],
+                                    false,
+                                    tx_arrow_rgb,
+                                );
+                                self.surface.draw_text_run(
+                                    draw_x + aw,
+                                    y_top,
+                                    &tx_val_w[..tx_val_len],
+                                    true,
+                                    tx_val_rgb,
+                                );
 
-                        let aw2 = self.surface.draw_text_run(
-                            draw_x,
-                            y_bot,
-                            &up_arrow_w[..up_arrow_len],
-                            false,
-                            tx_arrow_rgb,
-                        );
-                        self.surface.draw_text_run(
-                            draw_x + aw2,
-                            y_bot,
-                            &tx_val_w[..tx_val_len],
-                            true,
-                            tx_val_rgb,
-                        );
+                                let aw2 = self.surface.draw_text_run(
+                                    draw_x,
+                                    y_bot,
+                                    &down_arrow_w[..down_arrow_len],
+                                    false,
+                                    rx_arrow_rgb,
+                                );
+                                self.surface.draw_text_run(
+                                    draw_x + aw2,
+                                    y_bot,
+                                    &rx_val_w[..rx_val_len],
+                                    true,
+                                    rx_val_rgb,
+                                );
+                            }
+                            SpeedRowOrder::DownloadTop => {
+                                let aw = self.surface.draw_text_run(
+                                    draw_x,
+                                    y_top,
+                                    &down_arrow_w[..down_arrow_len],
+                                    false,
+                                    rx_arrow_rgb,
+                                );
+                                self.surface.draw_text_run(
+                                    draw_x + aw,
+                                    y_top,
+                                    &rx_val_w[..rx_val_len],
+                                    true,
+                                    rx_val_rgb,
+                                );
+
+                                let aw2 = self.surface.draw_text_run(
+                                    draw_x,
+                                    y_bot,
+                                    &up_arrow_w[..up_arrow_len],
+                                    false,
+                                    tx_arrow_rgb,
+                                );
+                                self.surface.draw_text_run(
+                                    draw_x + aw2,
+                                    y_bot,
+                                    &tx_val_w[..tx_val_len],
+                                    true,
+                                    tx_val_rgb,
+                                );
+                            }
+                        }
                         draw_x += net_w + seg_gap * 2 + 1;
                     }
                     if cfg.show_cpu {
@@ -1218,35 +1353,70 @@ mod win_widget {
                 WidgetLayout::SingleLine => {
                     let y_mid = ((desired_h - line_h) / 2).max(1);
                     if cfg.show_network {
-                        let aw = self.surface.draw_text_run(
-                            draw_x,
-                            y_mid,
-                            &down_arrow_w[..down_arrow_len],
-                            false,
-                            rx_arrow_rgb,
-                        );
-                        let vw = self.surface.draw_text_run(
-                            draw_x + aw,
-                            y_mid,
-                            &rx_val_w[..rx_val_len],
-                            true,
-                            rx_val_rgb,
-                        );
-                        let tx_x = draw_x + aw + vw + item_gap;
-                        let aw2 = self.surface.draw_text_run(
-                            tx_x,
-                            y_mid,
-                            &up_arrow_w[..up_arrow_len],
-                            false,
-                            tx_arrow_rgb,
-                        );
-                        self.surface.draw_text_run(
-                            tx_x + aw2,
-                            y_mid,
-                            &tx_val_w[..tx_val_len],
-                            true,
-                            tx_val_rgb,
-                        );
+                        match cfg.speed_order {
+                            SpeedRowOrder::UploadTop => {
+                                let aw = self.surface.draw_text_run(
+                                    draw_x,
+                                    y_mid,
+                                    &up_arrow_w[..up_arrow_len],
+                                    false,
+                                    tx_arrow_rgb,
+                                );
+                                let vw = self.surface.draw_text_run(
+                                    draw_x + aw,
+                                    y_mid,
+                                    &tx_val_w[..tx_val_len],
+                                    true,
+                                    tx_val_rgb,
+                                );
+                                let rx_x = draw_x + aw + vw + item_gap;
+                                let aw2 = self.surface.draw_text_run(
+                                    rx_x,
+                                    y_mid,
+                                    &down_arrow_w[..down_arrow_len],
+                                    false,
+                                    rx_arrow_rgb,
+                                );
+                                self.surface.draw_text_run(
+                                    rx_x + aw2,
+                                    y_mid,
+                                    &rx_val_w[..rx_val_len],
+                                    true,
+                                    rx_val_rgb,
+                                );
+                            }
+                            SpeedRowOrder::DownloadTop => {
+                                let aw = self.surface.draw_text_run(
+                                    draw_x,
+                                    y_mid,
+                                    &down_arrow_w[..down_arrow_len],
+                                    false,
+                                    rx_arrow_rgb,
+                                );
+                                let vw = self.surface.draw_text_run(
+                                    draw_x + aw,
+                                    y_mid,
+                                    &rx_val_w[..rx_val_len],
+                                    true,
+                                    rx_val_rgb,
+                                );
+                                let tx_x = draw_x + aw + vw + item_gap;
+                                let aw2 = self.surface.draw_text_run(
+                                    tx_x,
+                                    y_mid,
+                                    &up_arrow_w[..up_arrow_len],
+                                    false,
+                                    tx_arrow_rgb,
+                                );
+                                self.surface.draw_text_run(
+                                    tx_x + aw2,
+                                    y_mid,
+                                    &tx_val_w[..tx_val_len],
+                                    true,
+                                    tx_val_rgb,
+                                );
+                            }
+                        }
                         draw_x += net_w + seg_gap * 2 + 1;
                     }
                     if cfg.show_cpu {
@@ -1420,6 +1590,9 @@ mod win_widget {
             cfg.show_ram as u8,
             cfg.layout as u8,
             cfg.color_style as u8,
+            cfg.speed_order as u8,
+            cfg.font_family as u8,
+            cfg.font_weight as u8,
             cfg.font_size_px,
             cfg.background_opacity,
         ]);

@@ -15,12 +15,12 @@ NetFlash splits background monitoring from GPU rendering inside one binary so cl
 
 The taskbar pill and on-demand dashboard provide real-time and historical telemetry:
 
-- **Taskbar speed pill:** Renders live download and upload throughput in a clean monochrome Windows 11 pill next to the system tray (with optional pastel accents), scales with Per-Monitor DPI v2, skips idle GDI repaints, and hides automatically when fullscreen applications run.
+- **Taskbar speed pill:** Renders live upload and download throughput (upload on top by default, configurable) in a clean monochrome Windows 11 pill next to the system tray with selectable font family, weight (`Regular` default), size, and optional pastel accents; scales with Per-Monitor DPI v2, skips idle GDI repaints, and hides automatically during fullscreen apps.
 - **Taskbar hover summary:** Displays today's network totals, optional daily budget progress, CPU and RAM vitals, and top active network apps when hovering the taskbar pill, freeing its surface memory when closed.
 - **System tray menu:** Lets you open the dashboard, toggle the taskbar pill, toggle optional **CPU** and **RAM** segments, toggle the hover summary flyout, toggle launch at Windows sign-in, or quit the daemon.
 - **Overview view:** Displays live download and upload hero cards, optional daily budget tracker, a smooth Bezier spline waveform, 270-degree GPU radial gauges for CPU and RAM, live per-application network traffic, and an active adapter table.
 - **History view:** Switches between **Last Hour (1s)**, **Today (Hourly)**, **7 Days**, and **30 Days** buckets stored in `%APPDATA%\NetFlash\history.jsonl` and `%APPDATA%\NetFlash\app_history.jsonl`, ranks per-application data usage, and exports CSV reports.
-- **Settings view:** Persists changes atomically to `%APPDATA%\NetFlash\config.toml` and pushes updates to the running daemon and taskbar widget in real time, including toggles to disable hover summary or per-app tracking for minimal CPU and RAM usage.
+- **Settings view:** Persists changes atomically to `%APPDATA%\NetFlash\config.toml` and pushes updates to the running daemon and taskbar widget in real time, including a live pill preview, speed order, font family/weight/size selectors, and controls to reset or disable hover summary and per-app tracking.
 
 ## Project structure
 

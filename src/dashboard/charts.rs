@@ -10,6 +10,171 @@ use crate::telemetry::HistoryBucket;
 
 const CHART_PAD_X: f32 = 4.0;
 const CHART_PAD_Y: f32 = 8.0;
+const MAX_WAVEFORM_POINTS: usize = 160;
+
+/// Renders the vector NetFlash squircle & lightning brand emblem for sidebar and headers.
+pub fn brand_logo(size_px: f32) -> impl IntoElement {
+    div()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .rounded(px((size_px * 0.28).max(8.0)))
+        .bg(theme::accent_gradient(0x131e33, 0x0b1220))
+        .border_1()
+        .border_color(theme::color_alpha(theme::ACCENT_CYAN, 115))
+        .overflow_hidden()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    if w < 10.0 || h < 10.0 {
+                        return;
+                    }
+                    let ox = f32::from(bounds.left());
+                    let oy = f32::from(bounds.top());
+
+                    // Subtle ambient radial halo behind the lightning mark
+                    let glow_r = w * 0.34;
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: point(px(ox + w * 0.5 - glow_r), px(oy + h * 0.5 - glow_r)),
+                            size: size(px(glow_r * 2.0), px(glow_r * 2.0)),
+                        },
+                        px(glow_r),
+                        theme::hsla_alpha(theme::ACCENT_CYAN, 0.16),
+                        px(0.0),
+                        gpui::transparent_black(),
+                        Default::default(),
+                    ));
+
+                    let pt = |u: f32, v: f32| point(px(ox + w * u), px(oy + h * v));
+
+                    let mut bolt = PathBuilder::fill();
+                    bolt.move_to(pt(0.58, 0.16));
+                    bolt.line_to(pt(0.25, 0.54));
+                    bolt.line_to(pt(0.47, 0.54));
+                    bolt.line_to(pt(0.41, 0.84));
+                    bolt.line_to(pt(0.75, 0.46));
+                    bolt.line_to(pt(0.53, 0.46));
+                    bolt.close();
+                    if let Ok(path) = bolt.build() {
+                        window.paint_path(
+                            path,
+                            theme::accent_gradient(theme::TEXT_PRIMARY, theme::ACCENT_CYAN),
+                        );
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
+/// Renders a crisp vector icon (`0` = Overview pulse, `1` = History bars, `2` = Settings sliders).
+pub fn nav_icon(kind: u8, active: bool) -> impl IntoElement {
+    let hex = if active {
+        theme::ACCENT_CYAN
+    } else {
+        theme::TEXT_SECONDARY
+    };
+
+    div()
+        .size(px(15.0))
+        .flex_shrink_0()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    if w < 6.0 || h < 6.0 {
+                        return;
+                    }
+                    let ox = f32::from(bounds.left());
+                    let oy = f32::from(bounds.top());
+                    let pt = |u: f32, v: f32| point(px(ox + w * u), px(oy + h * v));
+
+                    match kind {
+                        0 => {
+                            let mut pulse = PathBuilder::stroke(px(1.6));
+                            pulse.move_to(pt(0.06, 0.54));
+                            pulse.line_to(pt(0.28, 0.54));
+                            pulse.line_to(pt(0.42, 0.20));
+                            pulse.line_to(pt(0.58, 0.80));
+                            pulse.line_to(pt(0.72, 0.46));
+                            pulse.line_to(pt(0.94, 0.46));
+                            if let Ok(path) = pulse.build() {
+                                window.paint_path(path, Hsla::from(theme::color(hex)));
+                            }
+                        }
+                        1 => {
+                            for (x_u, h_v) in [(0.12_f32, 0.42_f32), (0.41, 0.74), (0.70, 0.56)] {
+                                let bar_h = h * h_v;
+                                window.paint_quad(quad(
+                                    Bounds {
+                                        origin: point(px(ox + w * x_u), px(oy + h * 0.88 - bar_h)),
+                                        size: size(px(w * 0.19), px(bar_h)),
+                                    },
+                                    px(1.5),
+                                    theme::color(hex),
+                                    px(0.0),
+                                    gpui::transparent_black(),
+                                    Default::default(),
+                                ));
+                            }
+                        }
+                        _ => {
+                            for (track_v, knob_u) in [(0.32_f32, 0.64_f32), (0.68, 0.34)] {
+                                window.paint_quad(quad(
+                                    Bounds {
+                                        origin: point(px(ox + w * 0.10), px(oy + h * track_v - 0.8)),
+                                        size: size(px(w * 0.80), px(1.6)),
+                                    },
+                                    px(0.8),
+                                    theme::hsla_alpha(hex, 0.55),
+                                    px(0.0),
+                                    gpui::transparent_black(),
+                                    Default::default(),
+                                ));
+                                window.paint_quad(quad(
+                                    Bounds {
+                                        origin: point(px(ox + w * knob_u - 2.2), px(oy + h * track_v - 2.2)),
+                                        size: size(px(4.4), px(4.4)),
+                                    },
+                                    px(2.2),
+                                    theme::color(hex),
+                                    px(0.0),
+                                    gpui::transparent_black(),
+                                    Default::default(),
+                                ));
+                            }
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
+/// Downsamples large waveforms cleanly while preserving peaks and the latest sample.
+fn downsample_series(samples: &[f32], max_points: usize) -> Vec<f32> {
+    if samples.len() <= max_points || max_points < 4 {
+        return samples.to_vec();
+    }
+    let mut out = Vec::with_capacity(max_points);
+    let step = (samples.len() - 1) as f32 / (max_points - 1) as f32;
+    for i in 0..max_points - 1 {
+        let start = (i as f32 * step).floor() as usize;
+        let end = (((i + 1) as f32 * step).ceil() as usize).min(samples.len());
+        let slice = &samples[start..end.max(start + 1)];
+        let peak = slice.iter().copied().fold(0.0_f32, f32::max);
+        out.push(peak);
+    }
+    if let Some(&last) = samples.last() {
+        out.push(last);
+    }
+    out
+}
 
 /// Renders overlaid smooth Bezier spline waveforms with Oklab gradient fills and glowing live tips.
 pub fn dual_bandwidth_chart(
@@ -51,6 +216,8 @@ fn dual_series_chart(
     fixed_max: Option<f32>,
     height_px: f32,
 ) -> impl IntoElement {
+    let series_a = downsample_series(&series_a, MAX_WAVEFORM_POINTS);
+    let series_b = downsample_series(&series_b, MAX_WAVEFORM_POINTS);
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {

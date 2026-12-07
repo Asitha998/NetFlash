@@ -1,22 +1,32 @@
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
 
 use crate::app_tracker::AppUsageEntry;
-use crate::config::{AppConfig, RateUnit, WidgetColorStyle, WidgetLayout};
+use crate::config::{
+    AppConfig, RateUnit, SpeedRowOrder, TaskbarFont, TaskbarFontWeight, WidgetColorStyle,
+    WidgetLayout,
+};
 use crate::dashboard::{DashboardTab, NetFlashDashboard, charts, theme};
 use crate::ipc::HistoryRange;
-use crate::telemetry::{self, AdapterSnapshot};
+use crate::telemetry::{self, AdapterSnapshot, TelemetrySample};
 
 impl NetFlashDashboard {
-    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_sidebar(
+        &self,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let compact = viewport_w > 0.0 && viewport_w < 1040.0;
+        let sidebar_w = if compact { px(204.0) } else { px(236.0) };
+
         let status_hex = if self.connected_to_daemon {
             theme::STATUS_OK
         } else {
             theme::STATUS_WARN
         };
         let status_label = if self.connected_to_daemon {
-            "DAEMON LIVE"
+            "LIVE"
         } else {
-            "STANDALONE"
+            "LOCAL"
         };
         let poll_label = match self.config.poll_interval_ms {
             500 => "500ms",
@@ -29,24 +39,13 @@ impl NetFlashDashboard {
             .clone()
             .unwrap_or_else(|| "Auto Physical".to_string());
 
-        let mut active_pills = Vec::new();
-        if self.config.show_network {
-            active_pills.push("Net");
-        }
-        if self.config.show_cpu {
-            active_pills.push("CPU");
-        }
-        if self.config.show_ram {
-            active_pills.push("RAM");
-        }
-        let pills_text = if active_pills.is_empty() {
-            "None".to_string()
-        } else {
-            active_pills.join(" + ")
+        let order_label = match self.config.speed_order {
+            SpeedRowOrder::UploadTop => "\u{2191} Top / \u{2193} Bottom",
+            SpeedRowOrder::DownloadTop => "\u{2193} Top / \u{2191} Bottom",
         };
 
         div()
-            .w(px(230.0))
+            .w(sidebar_w)
             .h_full()
             .flex_shrink_0()
             .bg(theme::color(theme::BG_SIDEBAR))
@@ -69,25 +68,12 @@ impl NetFlashDashboard {
                             .items_center()
                             .gap_3()
                             .px_1()
-                            .child(
-                                div()
-                                    .size_9()
-                                    .rounded_xl()
-                                    .bg(theme::color(theme::BG_ELEVATED))
-                                    .border_1()
-                                    .border_color(theme::color(theme::BORDER_HIGHLIGHT))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::color(theme::TEXT_PRIMARY))
-                                    .child("NF"),
-                            )
+                            .child(charts::brand_logo(36.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .text_sm()
@@ -99,6 +85,7 @@ impl NetFlashDashboard {
                                         div()
                                             .text_xs()
                                             .text_color(theme::color(theme::TEXT_MUTED))
+                                            .truncate()
                                             .child("Taskbar Telemetry"),
                                     ),
                             ),
@@ -118,6 +105,7 @@ impl NetFlashDashboard {
                             )
                             .child(sidebar_nav_item(
                                 "nav-overview",
+                                0,
                                 "Overview",
                                 "1",
                                 self.active_tab == DashboardTab::Overview,
@@ -126,6 +114,7 @@ impl NetFlashDashboard {
                             ))
                             .child(sidebar_nav_item(
                                 "nav-history",
+                                1,
                                 "History",
                                 "2",
                                 self.active_tab == DashboardTab::History,
@@ -134,6 +123,7 @@ impl NetFlashDashboard {
                             ))
                             .child(sidebar_nav_item(
                                 "nav-settings",
+                                2,
                                 "Settings",
                                 "3",
                                 self.active_tab == DashboardTab::Settings,
@@ -150,19 +140,20 @@ impl NetFlashDashboard {
                             .border_color(theme::color(theme::BORDER))
                             .flex()
                             .flex_col()
-                            .gap_2p5()
+                            .gap_2()
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
+                                    .gap_2()
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::color(theme::TEXT_MUTED))
-                                            .child("DAEMON LINK"),
+                                            .child("DAEMON"),
                                     )
                                     .child(
                                         div()
@@ -230,7 +221,15 @@ impl NetFlashDashboard {
                             "Hidden".to_string()
                         },
                     ))
-                    .child(spec_row("Metrics", pills_text))
+                    .child(spec_row("Order", order_label.to_string()))
+                    .child(spec_row(
+                        "Type",
+                        format!(
+                            "{} {}",
+                            self.config.font_weight.label(),
+                            self.config.font_size_px
+                        ),
+                    ))
                     .child(spec_row(
                         "Style",
                         match self.config.color_style {
@@ -242,19 +241,22 @@ impl NetFlashDashboard {
             )
     }
 
-    pub(super) fn render_top_bar(&self) -> impl IntoElement {
+    pub(super) fn render_top_bar(&self, viewport_w: f32) -> impl IntoElement {
+        let compact = viewport_w > 0.0 && viewport_w < 1040.0;
+        let narrow = viewport_w > 0.0 && viewport_w < 860.0;
+
         let (title, subtitle) = match self.active_tab {
             DashboardTab::Overview => (
                 "Overview",
-                "Real-time network throughput, CPU, physical memory, and active applications",
+                "Real-time throughput, processor vitals, and per-application traffic",
             ),
             DashboardTab::History => (
                 "History",
-                "Hourly, 7-day, and 30-day network volume alongside per-application data usage",
+                "Hourly, 7-day, and 30-day transfer totals alongside per-app history",
             ),
             DashboardTab::Settings => (
                 "Settings",
-                "Live-synced taskbar style, hover summary flyout, app tracking, and startup",
+                "Live-synced taskbar widget typography, layout, hover flyout, and startup",
             ),
         };
 
@@ -263,11 +265,35 @@ impl NetFlashDashboard {
         let cpu_hex = theme::usage_hex(sample.cpu_pct, theme::ACCENT_CYAN);
         let mem_hex = theme::usage_hex(sample.mem_pct, theme::ACCENT_VIOLET);
 
+        let mut left = div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::color(theme::TEXT_PRIMARY))
+                    .child(title),
+            );
+
+        if !narrow {
+            left = left.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::color(theme::TEXT_MUTED))
+                    .truncate()
+                    .child(subtitle),
+            );
+        }
+
         div()
             .w_full()
-            .h(px(64.0))
+            .h(px(62.0))
             .flex_shrink_0()
-            .px_6()
+            .px(if compact { px(16.0) } else { px(24.0) })
             .bg(theme::color(theme::BG_SIDEBAR))
             .border_b_1()
             .border_color(theme::color(theme::BORDER))
@@ -275,29 +301,8 @@ impl NetFlashDashboard {
             .flex_row()
             .items_center()
             .justify_between()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::color(theme::TEXT_PRIMARY))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::color(theme::TEXT_MUTED))
-                            .truncate()
-                            .child(subtitle),
-                    ),
-            )
+            .gap_3()
+            .child(left)
             .child(
                 div()
                     .flex()
@@ -306,14 +311,14 @@ impl NetFlashDashboard {
                     .gap_2()
                     .flex_shrink_0()
                     .child(vital_chip(
-                        theme::ACCENT_EMERALD,
-                        "DOWN",
-                        telemetry::format_rate(sample.rx_bps, unit),
+                        theme::ACCENT_AMBER,
+                        "\u{2191}",
+                        telemetry::format_rate(sample.tx_bps, unit),
                     ))
                     .child(vital_chip(
-                        theme::ACCENT_AMBER,
-                        "UP",
-                        telemetry::format_rate(sample.tx_bps, unit),
+                        theme::ACCENT_EMERALD,
+                        "\u{2193}",
+                        telemetry::format_rate(sample.rx_bps, unit),
                     ))
                     .child(vital_chip(
                         cpu_hex,
@@ -380,7 +385,10 @@ impl NetFlashDashboard {
         )
     }
 
-    pub(super) fn render_overview(&self) -> impl IntoElement {
+    pub(super) fn render_overview(&self, viewport_w: f32) -> impl IntoElement {
+        let compact = viewport_w > 0.0 && viewport_w < 1040.0;
+        let narrow = viewport_w > 0.0 && viewport_w < 860.0;
+
         let sample = &self.live.sample;
         let stats = &self.live.stats;
         let unit = self.config.rate_unit;
@@ -420,60 +428,53 @@ impl NetFlashDashboard {
             .max(1);
         let mut live_app_rows: Vec<AnyElement> = Vec::with_capacity(top_apps.len().min(8));
         for app in top_apps.iter().take(8) {
-            live_app_rows.push(app_usage_row(app, max_app_bytes, unit, true));
+            live_app_rows.push(app_usage_row(app, max_app_bytes, unit, true, compact));
         }
 
         let mut adapter_rows: Vec<AnyElement> = Vec::with_capacity(adapters.len());
         for nic in adapters {
-            adapter_rows.push(adapter_row(nic, unit));
+            adapter_rows.push(adapter_row(nic, unit, compact));
         }
 
         let app_mode_badge = if !self.config.track_app_usage {
             "Disabled in Settings"
         } else if self.live.exact_app_counters {
-            "Exact TCP EStats + Socket I/O"
+            "TCP EStats + Process I/O"
         } else {
-            "Socket + I/O Attribution"
+            "Socket + Process I/O"
         };
 
-        let mut root = div()
-            .id("overview-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_6()
+        let mut col = div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap_5()
-            .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .gap_5()
-                    .child(speed_hero_card(
-                        "Download Throughput",
-                        "\u{2193}",
-                        telemetry::format_rate(sample.rx_bps, unit),
-                        telemetry::format_rate(stats.peak_rx_bps, unit),
-                        telemetry::format_rate(stats.avg_rx_bps, unit),
-                        theme::ACCENT_EMERALD,
-                    ))
-                    .child(speed_hero_card(
-                        "Upload Throughput",
-                        "\u{2191}",
-                        telemetry::format_rate(sample.tx_bps, unit),
-                        telemetry::format_rate(stats.peak_tx_bps, unit),
-                        telemetry::format_rate(stats.avg_tx_bps, unit),
-                        theme::ACCENT_AMBER,
-                    )),
-            );
+            .gap(if compact { px(16.0) } else { px(20.0) })
+            .child(responsive_two_col(
+                narrow,
+                speed_hero_card(
+                    "Download Throughput",
+                    "\u{2193}",
+                    telemetry::format_rate(sample.rx_bps, unit),
+                    telemetry::format_rate(stats.peak_rx_bps, unit),
+                    telemetry::format_rate(stats.avg_rx_bps, unit),
+                    theme::ACCENT_EMERALD,
+                    narrow,
+                ),
+                speed_hero_card(
+                    "Upload Throughput",
+                    "\u{2191}",
+                    telemetry::format_rate(sample.tx_bps, unit),
+                    telemetry::format_rate(stats.peak_tx_bps, unit),
+                    telemetry::format_rate(stats.avg_tx_bps, unit),
+                    theme::ACCENT_AMBER,
+                    narrow,
+                ),
+            ));
 
         if budget_gb > 0 {
             let budget_bytes = (budget_gb as u64) * 1024 * 1024 * 1024;
             let pct = ((today_total as f64 / budget_bytes.max(1) as f64) * 100.0) as f32;
-            root = root.child(panel(
+            col = col.child(panel(
                 "Daily Data Budget",
                 Some(SharedString::from(format!(
                     "{} / {} GB ({:.1}%)",
@@ -499,9 +500,9 @@ impl NetFlashDashboard {
                             .text_xs()
                             .text_color(theme::color(theme::TEXT_MUTED))
                             .child(format!(
-                                "Today \u{2193} {}  \u{2022}  \u{2191} {}",
+                                "Today \u{2191} {}  \u{2022}  \u{2193} {}",
+                                telemetry::format_bytes(self.live.today_tx_bytes),
                                 telemetry::format_bytes(self.live.today_rx_bytes),
-                                telemetry::format_bytes(self.live.today_tx_bytes)
                             ))
                             .child(format!(
                                 "Remaining {}",
@@ -511,53 +512,50 @@ impl NetFlashDashboard {
             ));
         }
 
-        root.child(panel(
-            "Live Bandwidth Waveform",
-            Some(SharedString::from(format!(
-                "Today {}  \u{2022}  Peak \u{2193} {}",
-                telemetry::format_bytes(today_total),
-                telemetry::format_rate(stats.peak_rx_bps, unit)
-            ))),
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
+        col = col
+            .child(panel(
+                "Live Bandwidth Waveform",
+                Some(SharedString::from(format!(
+                    "Today {}  \u{2022}  Peak \u{2193} {}",
+                    telemetry::format_bytes(today_total),
+                    telemetry::format_rate(stats.peak_rx_bps, unit)
+                ))),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_4()
+                            .child(legend_dot(
+                                theme::ACCENT_EMERALD,
+                                format!("Download {}", telemetry::format_rate(sample.rx_bps, unit)),
+                            ))
+                            .child(legend_dot(
+                                theme::ACCENT_AMBER,
+                                format!("Upload {}", telemetry::format_rate(sample.tx_bps, unit)),
+                            )),
+                    )
+                    .child(charts::dual_bandwidth_chart(rx_series, tx_series, 185.0)),
+            ))
+            .child(responsive_two_col(
+                narrow,
+                responsive_card(
+                    narrow,
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_4()
-                        .child(legend_dot(
-                            theme::ACCENT_EMERALD,
-                            format!("Download {}", telemetry::format_rate(sample.rx_bps, unit)),
-                        ))
-                        .child(legend_dot(
-                            theme::ACCENT_AMBER,
-                            format!("Upload {}", telemetry::format_rate(sample.tx_bps, unit)),
-                        )),
-                )
-                .child(charts::dual_bandwidth_chart(rx_series, tx_series, 185.0)),
-        ))
-        .child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .gap_5()
-                .child(row_card(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_5()
                         .child(charts::radial_gauge(
                             sample.cpu_pct,
                             "CPU",
                             theme::ACCENT_CYAN,
                             theme::ACCENT_INDIGO,
-                            108.0,
+                            104.0,
                         ))
                         .child(
                             div()
@@ -588,19 +586,20 @@ impl NetFlashDashboard {
                                     6.0,
                                 )),
                         ),
-                ))
-                .child(row_card(
+                ),
+                responsive_card(
+                    narrow,
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_5()
+                        .gap_4()
                         .child(charts::radial_gauge(
                             sample.mem_pct,
                             "RAM",
                             theme::ACCENT_VIOLET,
                             theme::ACCENT_PINK,
-                            108.0,
+                            104.0,
                         ))
                         .child(
                             div()
@@ -633,59 +632,68 @@ impl NetFlashDashboard {
                                     format!("{:.1}%", stats.peak_mem_pct),
                                 )),
                         ),
-                )),
-        )
-        .child(panel(
-            "Live Network Applications",
-            Some(SharedString::from(app_mode_badge)),
-            if !self.config.track_app_usage {
-                div()
-                    .py_3()
-                    .text_xs()
-                    .text_color(theme::color(theme::TEXT_MUTED))
-                    .child("Per-app network tracking is disabled. Enable it in Settings to inspect app traffic.")
-                    .into_any_element()
-            } else if live_app_rows.is_empty() {
-                div()
-                    .py_3()
-                    .text_xs()
-                    .text_color(theme::color(theme::TEXT_MUTED))
-                    .child("No active application traffic detected yet.")
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(live_app_rows)
-                    .into_any_element()
-            },
-        ))
-        .child(panel(
-            "Active Network Adapters",
-            Some(SharedString::from(format!(
-                "{active_adapter_count} up / {} detected",
-                adapters.len()
-            ))),
-            if adapter_rows.is_empty() {
-                div()
-                    .py_3()
-                    .text_xs()
-                    .text_color(theme::color(theme::TEXT_MUTED))
-                    .child("No active network adapters reported yet.")
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(adapter_rows)
-                    .into_any_element()
-            },
-        ))
+                ),
+            ))
+            .child(panel(
+                "Live Network Applications",
+                Some(SharedString::from(app_mode_badge)),
+                if !self.config.track_app_usage {
+                    div()
+                        .py_3()
+                        .text_xs()
+                        .text_color(theme::color(theme::TEXT_MUTED))
+                        .child("Per-app network tracking is disabled. Enable it in Settings to inspect app traffic.")
+                        .into_any_element()
+                } else if live_app_rows.is_empty() {
+                    div()
+                        .py_3()
+                        .text_xs()
+                        .text_color(theme::color(theme::TEXT_MUTED))
+                        .child("No active application traffic detected yet.")
+                        .into_any_element()
+                } else {
+                    app_table_container(true, compact, live_app_rows).into_any_element()
+                },
+            ))
+            .child(panel(
+                "Active Network Adapters",
+                Some(SharedString::from(format!(
+                    "{active_adapter_count} up / {} detected",
+                    adapters.len()
+                ))),
+                if adapter_rows.is_empty() {
+                    div()
+                        .py_3()
+                        .text_xs()
+                        .text_color(theme::color(theme::TEXT_MUTED))
+                        .child("No active network adapters reported yet.")
+                        .into_any_element()
+                } else {
+                    div()
+                        .w_full()
+                        .rounded_xl()
+                        .bg(theme::color(theme::BG_SURFACE))
+                        .border_1()
+                        .border_color(theme::color(theme::BORDER_SUBTLE))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .children(adapter_rows)
+                        .into_any_element()
+                },
+            ));
+
+        scroll_page("overview-scroll", compact, col)
     }
 
-    pub(super) fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_history(
+        &self,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let compact = viewport_w > 0.0 && viewport_w < 1040.0;
+        let narrow = viewport_w > 0.0 && viewport_w < 860.0;
+
         let range = self.history_range;
         let unit = self.config.rate_unit;
         let payload = self.history.as_ref();
@@ -713,7 +721,7 @@ impl NetFlashDashboard {
             .max(1);
         let mut history_app_rows: Vec<AnyElement> = Vec::with_capacity(app_usage.len());
         for app in app_usage {
-            history_app_rows.push(app_usage_row(app, max_app_total, unit, false));
+            history_app_rows.push(app_usage_row(app, max_app_total, unit, false, compact));
         }
 
         let range_title = match range {
@@ -723,128 +731,159 @@ impl NetFlashDashboard {
             HistoryRange::Last30Days => "Last 30 Days Data Transfer",
         };
 
-        div()
-            .id("history-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_6()
+        let controls_bar = div()
+            .w_full()
+            .flex_shrink_0()
             .flex()
-            .flex_col()
-            .gap_5()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
             .child(
                 div()
-                    .w_full()
-                    .flex_shrink_0()
+                    .p_1()
+                    .rounded_xl()
+                    .bg(theme::color(theme::BG_PANEL))
+                    .border_1()
+                    .border_color(theme::color(theme::BORDER))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(range_pill(
+                        "range-hour",
+                        "Last Hour (1s)",
+                        range == HistoryRange::LastHour,
+                        cx,
+                        |this, cx| this.set_history_range(HistoryRange::LastHour, cx),
+                    ))
+                    .child(range_pill(
+                        "range-today",
+                        "Today (Hourly)",
+                        range == HistoryRange::TodayHourly,
+                        cx,
+                        |this, cx| this.set_history_range(HistoryRange::TodayHourly, cx),
+                    ))
+                    .child(range_pill(
+                        "range-7d",
+                        "7 Days",
+                        range == HistoryRange::Last7Days,
+                        cx,
+                        |this, cx| this.set_history_range(HistoryRange::Last7Days, cx),
+                    ))
+                    .child(range_pill(
+                        "range-30d",
+                        "30 Days",
+                        range == HistoryRange::Last30Days,
+                        cx,
+                        |this, cx| this.set_history_range(HistoryRange::Last30Days, cx),
+                    )),
+            )
+            .child(
+                div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap_4()
+                    .gap_2()
                     .child(
                         div()
-                            .p_1()
-                            .rounded_xl()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_full()
                             .bg(theme::color(theme::BG_PANEL))
                             .border_1()
                             .border_color(theme::color(theme::BORDER))
-                            .flex()
-                            .flex_row()
-                            .gap_1()
-                            .child(range_pill(
-                                "range-hour",
-                                "Last Hour (1s)",
-                                range == HistoryRange::LastHour,
-                                cx,
-                                |this, cx| this.set_history_range(HistoryRange::LastHour, cx),
-                            ))
-                            .child(range_pill(
-                                "range-today",
-                                "Today (Hourly)",
-                                range == HistoryRange::TodayHourly,
-                                cx,
-                                |this, cx| this.set_history_range(HistoryRange::TodayHourly, cx),
-                            ))
-                            .child(range_pill(
-                                "range-7d",
-                                "7 Days",
-                                range == HistoryRange::Last7Days,
-                                cx,
-                                |this, cx| this.set_history_range(HistoryRange::Last7Days, cx),
-                            ))
-                            .child(range_pill(
-                                "range-30d",
-                                "30 Days",
-                                range == HistoryRange::Last30Days,
-                                cx,
-                                |this, cx| this.set_history_range(HistoryRange::Last30Days, cx),
-                            )),
+                            .text_xs()
+                            .text_color(theme::color(theme::TEXT_SECONDARY))
+                            .child(format!("{} buckets", buckets.len())),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_full()
-                                    .bg(theme::color(theme::BG_PANEL))
-                                    .border_1()
-                                    .border_color(theme::color(theme::BORDER))
-                                    .text_xs()
-                                    .text_color(theme::color(theme::TEXT_SECONDARY))
-                                    .child(format!("{} buckets", buckets.len())),
-                            )
-                            .child(
-                                div()
-                                    .id("export-csv-btn")
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_lg()
-                                    .bg(theme::color(theme::BG_PANEL))
-                                    .border_1()
-                                    .border_color(theme::color(theme::BORDER_HIGHLIGHT))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::color(theme::TEXT_PRIMARY))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::color(theme::BG_HOVER)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.export_history_csv(cx);
-                                    }))
-                                    .child("Export CSV"),
-                            ),
+                            .id("export-csv-btn")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_lg()
+                            .bg(theme::color(theme::BG_PANEL))
+                            .border_1()
+                            .border_color(theme::color(theme::BORDER_HIGHLIGHT))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::color(theme::TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::color(theme::BG_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_history_csv(cx);
+                            }))
+                            .child("Export CSV"),
                     ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .gap_4()
-                    .child(summary_stat_card(
-                        "Downloaded",
-                        telemetry::format_bytes(total_rx),
-                        format!("Peak {}", telemetry::format_rate(peak_rx, unit)),
-                        theme::ACCENT_EMERALD,
-                    ))
-                    .child(summary_stat_card(
-                        "Uploaded",
-                        telemetry::format_bytes(total_tx),
-                        format!("Peak {}", telemetry::format_rate(peak_tx, unit)),
-                        theme::ACCENT_AMBER,
-                    ))
-                    .child(summary_stat_card(
-                        "Combined Volume",
-                        telemetry::format_bytes(combined),
-                        "RX + TX Total".to_string(),
-                        theme::ACCENT_CYAN,
-                    )),
-            )
+            );
+
+        let stats_row = if narrow {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(summary_stat_card(
+                    "Downloaded",
+                    telemetry::format_bytes(total_rx),
+                    format!("Peak {}", telemetry::format_rate(peak_rx, unit)),
+                    theme::ACCENT_EMERALD,
+                    true,
+                ))
+                .child(summary_stat_card(
+                    "Uploaded",
+                    telemetry::format_bytes(total_tx),
+                    format!("Peak {}", telemetry::format_rate(peak_tx, unit)),
+                    theme::ACCENT_AMBER,
+                    true,
+                ))
+                .child(summary_stat_card(
+                    "Combined Volume",
+                    telemetry::format_bytes(combined),
+                    "RX + TX Total".to_string(),
+                    theme::ACCENT_CYAN,
+                    true,
+                ))
+        } else {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .gap_4()
+                .child(summary_stat_card(
+                    "Downloaded",
+                    telemetry::format_bytes(total_rx),
+                    format!("Peak {}", telemetry::format_rate(peak_rx, unit)),
+                    theme::ACCENT_EMERALD,
+                    false,
+                ))
+                .child(summary_stat_card(
+                    "Uploaded",
+                    telemetry::format_bytes(total_tx),
+                    format!("Peak {}", telemetry::format_rate(peak_tx, unit)),
+                    theme::ACCENT_AMBER,
+                    false,
+                ))
+                .child(summary_stat_card(
+                    "Combined Volume",
+                    telemetry::format_bytes(combined),
+                    "RX + TX Total".to_string(),
+                    theme::ACCENT_CYAN,
+                    false,
+                ))
+        };
+
+        let col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(if compact { px(16.0) } else { px(20.0) })
+            .child(controls_bar)
+            .child(stats_row)
             .child(panel(
                 range_title,
                 Some(SharedString::from("Download vs. Upload")),
@@ -885,12 +924,7 @@ impl NetFlashDashboard {
                         .child("No application network history recorded for this period yet.")
                         .into_any_element()
                 } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .children(history_app_rows)
-                        .into_any_element()
+                    app_table_container(false, compact, history_app_rows).into_any_element()
                 },
             ))
             .child(panel(
@@ -916,10 +950,18 @@ impl NetFlashDashboard {
                             )),
                     )
                     .child(charts::dual_percent_chart(cpu_trend, mem_trend, 175.0)),
-            ))
+            ));
+
+        scroll_page("history-scroll", compact, col)
     }
 
-    pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_settings(
+        &self,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let compact = viewport_w > 0.0 && viewport_w < 1040.0;
+
         let cfg = &self.config;
         let adapters = &self.live.adapters;
         let mut adapter_chips: Vec<AnyElement> = Vec::with_capacity(adapters.len());
@@ -932,23 +974,20 @@ impl NetFlashDashboard {
             adapter_chips.push(adapter_select_chip(idx, nic_name, is_selected, cx));
         }
 
-        div()
-            .id("settings-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_6()
+        let col = div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap_5()
+            .gap(if compact { px(16.0) } else { px(20.0) })
             .child(panel(
                 "Taskbar Speed Widget",
-                Some(SharedString::from("Changes sync live via Named Pipe")),
+                Some(SharedString::from("Live-synced via Named Pipe")),
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .child(render_taskbar_pill_preview(cfg, &self.live.sample))
                     .child(toggle_setting_row(
                         "set-show-widget",
                         "Show Taskbar Speed Widget",
@@ -964,7 +1003,7 @@ impl NetFlashDashboard {
                     .child(toggle_setting_row(
                         "set-show-net",
                         "Show Network Speed",
-                        "Include real-time download and upload throughput in the taskbar pill",
+                        "Include real-time upload and download throughput in the taskbar pill",
                         cfg.show_network,
                         cx,
                         |this, cx| {
@@ -1022,11 +1061,45 @@ impl NetFlashDashboard {
                         },
                     ))
                     .child(option_row(
+                        compact,
+                        "Speed Row Order",
+                        "Place Upload above Download or Download above Upload",
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(segmented_option(
+                                "order-up-top",
+                                "\u{2191} Up Top / \u{2193} Down Bottom",
+                                cfg.speed_order == SpeedRowOrder::UploadTop,
+                                cx,
+                                |this, cx| {
+                                    let mut next = this.config.clone();
+                                    next.speed_order = SpeedRowOrder::UploadTop;
+                                    this.apply_config_change(next, cx);
+                                },
+                            ))
+                            .child(segmented_option(
+                                "order-down-top",
+                                "\u{2193} Down Top / \u{2191} Up Bottom",
+                                cfg.speed_order == SpeedRowOrder::DownloadTop,
+                                cx,
+                                |this, cx| {
+                                    let mut next = this.config.clone();
+                                    next.speed_order = SpeedRowOrder::DownloadTop;
+                                    this.apply_config_change(next, cx);
+                                },
+                            )),
+                    ))
+                    .child(option_row(
+                        compact,
                         "Color Theme",
                         "Choose clean monochrome Windows 11 styling or subtle pastel accents",
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap_1p5()
                             .child(segmented_option(
                                 "style-mono",
@@ -1052,11 +1125,13 @@ impl NetFlashDashboard {
                             )),
                     ))
                     .child(option_row(
+                        compact,
                         "Layout Mode",
                         "Arrange network and resource metrics across one or two rows",
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap_1p5()
                             .child(segmented_option(
                                 "layout-two",
@@ -1082,11 +1157,102 @@ impl NetFlashDashboard {
                             )),
                     ))
                     .child(option_row(
+                        compact,
+                        "Font Family",
+                        "Select Windows UI sans-serif, compact variable, or monospace digits",
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(font_family_btn(
+                                "ff-segoe",
+                                TaskbarFont::SegoeUi,
+                                cfg.font_family,
+                                cx,
+                            ))
+                            .child(font_family_btn(
+                                "ff-bahn",
+                                TaskbarFont::Bahnschrift,
+                                cfg.font_family,
+                                cx,
+                            ))
+                            .child(font_family_btn(
+                                "ff-consolas",
+                                TaskbarFont::Consolas,
+                                cfg.font_family,
+                                cx,
+                            ))
+                            .child(font_family_btn(
+                                "ff-cascadia",
+                                TaskbarFont::CascadiaMono,
+                                cfg.font_family,
+                                cx,
+                            )),
+                    ))
+                    .child(option_row(
+                        compact,
+                        "Font Weight",
+                        "Control stroke thickness in the taskbar pill (Regular recommended)",
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(font_weight_btn(
+                                "fw-light",
+                                TaskbarFontWeight::Light,
+                                cfg.font_weight,
+                                cx,
+                            ))
+                            .child(font_weight_btn(
+                                "fw-regular",
+                                TaskbarFontWeight::Regular,
+                                cfg.font_weight,
+                                cx,
+                            ))
+                            .child(font_weight_btn(
+                                "fw-medium",
+                                TaskbarFontWeight::Medium,
+                                cfg.font_weight,
+                                cx,
+                            ))
+                            .child(font_weight_btn(
+                                "fw-semi",
+                                TaskbarFontWeight::Semibold,
+                                cfg.font_weight,
+                                cx,
+                            ))
+                            .child(font_weight_btn(
+                                "fw-bold",
+                                TaskbarFontWeight::Bold,
+                                cfg.font_weight,
+                                cx,
+                            )),
+                    ))
+                    .child(option_row(
+                        compact,
+                        "Font Size",
+                        "Base font height scaled automatically by monitor DPI",
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(font_size_btn("fs-10", 10, cfg.font_size_px, cx))
+                            .child(font_size_btn("fs-11", 11, cfg.font_size_px, cx))
+                            .child(font_size_btn("fs-12", 12, cfg.font_size_px, cx))
+                            .child(font_size_btn("fs-13", 13, cfg.font_size_px, cx))
+                            .child(font_size_btn("fs-14", 14, cfg.font_size_px, cx)),
+                    ))
+                    .child(option_row(
+                        compact,
                         "Speed Unit Format",
                         "Choose bytes per second or bits per second scaling",
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap_1p5()
                             .child(segmented_option(
                                 "unit-bytes",
@@ -1112,23 +1278,13 @@ impl NetFlashDashboard {
                             )),
                     ))
                     .child(option_row(
-                        "Font Size",
-                        "Base font height scaled by monitor DPI",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_1p5()
-                            .child(font_size_btn("fs-11", 11, cfg.font_size_px, cx))
-                            .child(font_size_btn("fs-12", 12, cfg.font_size_px, cx))
-                            .child(font_size_btn("fs-13", 13, cfg.font_size_px, cx))
-                            .child(font_size_btn("fs-14", 14, cfg.font_size_px, cx)),
-                    ))
-                    .child(option_row(
+                        compact,
                         "Background Opacity",
                         "Adjust frosted pill surface translucency on the Windows taskbar",
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap_1p5()
                             .child(opacity_btn("op-0", 0, cfg.background_opacity, cx))
                             .child(opacity_btn("op-35", 35, cfg.background_opacity, cx))
@@ -1158,17 +1314,41 @@ impl NetFlashDashboard {
                         },
                     ))
                     .child(option_row(
+                        compact,
                         "Daily Data Usage Budget",
                         "Show a daily progress bar in Overview and the taskbar hover summary",
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap_1p5()
                             .child(budget_btn("bud-0", 0, cfg.daily_budget_gb, cx))
                             .child(budget_btn("bud-5", 5, cfg.daily_budget_gb, cx))
                             .child(budget_btn("bud-10", 10, cfg.daily_budget_gb, cx))
                             .child(budget_btn("bud-25", 25, cfg.daily_budget_gb, cx))
                             .child(budget_btn("bud-50", 50, cfg.daily_budget_gb, cx)),
+                    ))
+                    .child(option_row(
+                        compact,
+                        "Reset Application History",
+                        "Clear all stored per-application usage totals in app_history.jsonl",
+                        div()
+                            .id("reset-app-history-btn")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_lg()
+                            .bg(theme::color_alpha(theme::STATUS_CRIT, 26))
+                            .border_1()
+                            .border_color(theme::color_alpha(theme::STATUS_CRIT, 100))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::color(theme::TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::color_alpha(theme::STATUS_CRIT, 45)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_app_history(cx);
+                            }))
+                            .child("Clear App History"),
                     )),
             ))
             .child(panel(
@@ -1180,11 +1360,13 @@ impl NetFlashDashboard {
                     .flex_col()
                     .gap_3()
                     .child(option_row(
+                        compact,
                         "Polling Interval",
                         "Controls both taskbar widget updates and 1-hour ring cadence",
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap_1p5()
                             .child(segmented_option(
                                 "poll-500",
@@ -1275,8 +1457,246 @@ impl NetFlashDashboard {
                         this.apply_config_change(next, cx);
                     },
                 ),
-            ))
+            ));
+
+        scroll_page("settings-scroll", compact, col)
     }
+}
+
+/// Two-layer scroll wrapper so top cards never clip when flex content overflows.
+fn scroll_page(id: &'static str, compact: bool, content: impl IntoElement) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .min_h_0()
+        .size_full()
+        .overflow_y_scroll()
+        .child(
+            div()
+                .w_full()
+                .p(if compact { px(16.0) } else { px(24.0) })
+                .child(content),
+        )
+}
+
+fn responsive_two_col(
+    vertical: bool,
+    a: impl IntoElement,
+    b: impl IntoElement,
+) -> impl IntoElement {
+    if vertical {
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(a)
+            .child(b)
+    } else {
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .gap_5()
+            .child(a)
+            .child(b)
+    }
+}
+
+fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> impl IntoElement {
+    let unit = cfg.rate_unit;
+    let rx_text = telemetry::format_rate(sample.rx_bps, unit);
+    let tx_text = telemetry::format_rate(sample.tx_bps, unit);
+    let accent_mode = cfg.color_style == WidgetColorStyle::SubtleAccent;
+
+    let gpui_weight = match cfg.font_weight {
+        TaskbarFontWeight::Light => FontWeight::LIGHT,
+        TaskbarFontWeight::Regular => FontWeight::NORMAL,
+        TaskbarFontWeight::Medium => FontWeight::MEDIUM,
+        TaskbarFontWeight::Semibold => FontWeight::SEMIBOLD,
+        TaskbarFontWeight::Bold => FontWeight::BOLD,
+    };
+
+    let up_col = if accent_mode {
+        theme::ACCENT_AMBER
+    } else {
+        theme::TEXT_PRIMARY
+    };
+    let down_col = if accent_mode {
+        theme::ACCENT_EMERALD
+    } else {
+        theme::TEXT_PRIMARY
+    };
+    let cpu_col = if accent_mode {
+        theme::usage_hex(sample.cpu_pct, theme::ACCENT_CYAN)
+    } else {
+        theme::TEXT_PRIMARY
+    };
+    let ram_col = if accent_mode {
+        theme::usage_hex(sample.mem_pct, theme::ACCENT_VIOLET)
+    } else {
+        theme::TEXT_PRIMARY
+    };
+
+    let bg_alpha = ((cfg.background_opacity as u32 * 235) / 100).clamp(12, 240) as u8;
+    let font_px = px(cfg.font_size_px as f32);
+
+    let mut pill = div()
+        .px_3()
+        .py_1p5()
+        .rounded_lg()
+        .bg(theme::color_alpha(0x16191f, bg_alpha))
+        .border_1()
+        .border_color(theme::color_alpha(0x444c5c, if cfg.background_opacity == 0 { 28 } else { 140 }))
+        .font_family(cfg.font_family.face_name())
+        .text_size(font_px)
+        .font_weight(gpui_weight)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2p5();
+
+    let up_el = div()
+        .text_color(theme::color(up_col))
+        .child(format!("\u{2191} {tx_text}"));
+    let down_el = div()
+        .text_color(theme::color(down_col))
+        .child(format!("\u{2193} {rx_text}"));
+
+    if cfg.show_network {
+        let net_seg = match cfg.layout {
+            WidgetLayout::CompactTwoLine => match cfg.speed_order {
+                SpeedRowOrder::UploadTop => div().flex().flex_col().gap_0p5().child(up_el).child(down_el),
+                SpeedRowOrder::DownloadTop => div().flex().flex_col().gap_0p5().child(down_el).child(up_el),
+            },
+            WidgetLayout::SingleLine => match cfg.speed_order {
+                SpeedRowOrder::UploadTop => div().flex().flex_row().gap_2().child(up_el).child(down_el),
+                SpeedRowOrder::DownloadTop => div().flex().flex_row().gap_2().child(down_el).child(up_el),
+            },
+        };
+        pill = pill.child(net_seg);
+    }
+
+    if cfg.show_cpu {
+        if cfg.show_network {
+            pill = pill.child(div().w(px(1.0)).h_5().bg(theme::color(theme::BORDER_HIGHLIGHT)));
+        }
+        let cpu_val = format!("{:.0}%", sample.cpu_pct.clamp(0.0, 100.0));
+        let cpu_seg = match cfg.layout {
+            WidgetLayout::CompactTwoLine => div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(div().text_color(theme::color(theme::TEXT_SECONDARY)).child("CPU"))
+                .child(div().text_color(theme::color(cpu_col)).child(cpu_val)),
+            WidgetLayout::SingleLine => div()
+                .flex()
+                .flex_row()
+                .gap_1()
+                .child(div().text_color(theme::color(theme::TEXT_SECONDARY)).child("CPU"))
+                .child(div().text_color(theme::color(cpu_col)).child(cpu_val)),
+        };
+        pill = pill.child(cpu_seg);
+    }
+
+    if cfg.show_ram {
+        if cfg.show_network || cfg.show_cpu {
+            pill = pill.child(div().w(px(1.0)).h_5().bg(theme::color(theme::BORDER_HIGHLIGHT)));
+        }
+        let ram_val = format!("{:.0}%", sample.mem_pct.clamp(0.0, 100.0));
+        let ram_seg = match cfg.layout {
+            WidgetLayout::CompactTwoLine => div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(div().text_color(theme::color(theme::TEXT_SECONDARY)).child("RAM"))
+                .child(div().text_color(theme::color(ram_col)).child(ram_val)),
+            WidgetLayout::SingleLine => div()
+                .flex()
+                .flex_row()
+                .gap_1()
+                .child(div().text_color(theme::color(theme::TEXT_SECONDARY)).child("RAM"))
+                .child(div().text_color(theme::color(ram_col)).child(ram_val)),
+        };
+        pill = pill.child(ram_seg);
+    }
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px_4()
+        .py_3()
+        .rounded_lg()
+        .bg(theme::color(theme::BG_BASE))
+        .border_1()
+        .border_color(theme::color(theme::BORDER_SUBTLE))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::color(theme::TEXT_SECONDARY))
+                        .child("LIVE TASKBAR PREVIEW"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::color(theme::TEXT_MUTED))
+                        .child(format!(
+                            "{} \u{2022} {} {}px",
+                            cfg.font_family.label(),
+                            cfg.font_weight.label(),
+                            cfg.font_size_px
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .px_3()
+                .py_1p5()
+                .rounded_lg()
+                .bg(theme::color(0x0c111b))
+                .border_1()
+                .border_color(theme::color(theme::BORDER))
+                .child(pill),
+        )
+}
+
+fn font_family_btn(
+    id: &'static str,
+    family: TaskbarFont,
+    current: TaskbarFont,
+    cx: &mut Context<NetFlashDashboard>,
+) -> impl IntoElement {
+    segmented_option(id, family.label(), current == family, cx, move |this, cx| {
+        let mut next = this.config.clone();
+        next.font_family = family;
+        this.apply_config_change(next, cx);
+    })
+}
+
+fn font_weight_btn(
+    id: &'static str,
+    weight: TaskbarFontWeight,
+    current: TaskbarFontWeight,
+    cx: &mut Context<NetFlashDashboard>,
+) -> impl IntoElement {
+    segmented_option(id, weight.label(), current == weight, cx, move |this, cx| {
+        let mut next = this.config.clone();
+        next.font_weight = weight;
+        this.apply_config_change(next, cx);
+    })
 }
 
 fn font_size_btn(
@@ -1372,6 +1792,7 @@ fn adapter_select_chip(
 
 fn sidebar_nav_item(
     id: &'static str,
+    icon_kind: u8,
     label: &'static str,
     shortcut: &'static str,
     active: bool,
@@ -1379,12 +1800,12 @@ fn sidebar_nav_item(
     on_click: impl Fn(&mut NetFlashDashboard, &mut Context<NetFlashDashboard>) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        theme::color_alpha(theme::ACCENT_CYAN, 24)
+        theme::color_alpha(theme::ACCENT_CYAN, 22)
     } else {
         theme::color_alpha(0x000000, 0)
     };
     let border = if active {
-        theme::color_alpha(theme::ACCENT_CYAN, 75)
+        theme::color_alpha(theme::ACCENT_CYAN, 70)
     } else {
         theme::color_alpha(0x000000, 0)
     };
@@ -1416,17 +1837,7 @@ fn sidebar_nav_item(
                 .flex_row()
                 .items_center()
                 .gap_2p5()
-                .child(
-                    div()
-                        .w(px(3.0))
-                        .h_4()
-                        .rounded_full()
-                        .bg(if active {
-                            theme::color(theme::ACCENT_CYAN)
-                        } else {
-                            theme::color_alpha(0x000000, 0)
-                        }),
-                )
+                .child(charts::nav_icon(icon_kind, active))
                 .child(
                     div()
                         .text_sm()
@@ -1460,8 +1871,10 @@ fn speed_hero_card(
     peak_speed: String,
     avg_speed: String,
     accent_hex: u32,
+    stacked: bool,
 ) -> impl IntoElement {
-    row_card(
+    responsive_card(
+        stacked,
         div()
             .flex()
             .flex_col()
@@ -1472,15 +1885,18 @@ fn speed_hero_card(
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
+                            .min_w_0()
                             .child(
                                 div()
                                     .size_6()
+                                    .flex_shrink_0()
                                     .rounded_lg()
                                     .bg(theme::color_alpha(accent_hex, 32))
                                     .flex()
@@ -1496,11 +1912,13 @@ fn speed_hero_card(
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::color(theme::TEXT_SECONDARY))
+                                    .truncate()
                                     .child(title),
                             ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px_2p5()
                             .py_0p5()
                             .rounded_full()
@@ -1546,8 +1964,10 @@ fn summary_stat_card(
     value: String,
     subtitle: String,
     accent_hex: u32,
+    stacked: bool,
 ) -> impl IntoElement {
-    row_card(
+    responsive_card(
+        stacked,
         div()
             .flex()
             .flex_col()
@@ -1583,66 +2003,144 @@ fn summary_stat_card(
     )
 }
 
+fn app_table_container(
+    show_live_rates: bool,
+    compact: bool,
+    rows: Vec<AnyElement>,
+) -> impl IntoElement {
+    let header = div()
+        .w_full()
+        .px_3p5()
+        .py_2()
+        .bg(theme::color(theme::BG_PANEL))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::color(theme::TEXT_MUTED))
+        .child(div().flex_1().min_w_0().child("APPLICATION"))
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .children((show_live_rates && !compact).then(|| {
+                    div().w(px(138.0)).text_right().child("LIVE RATE")
+                }))
+                .children((!compact).then(|| div().w(px(82.0)).text_right().child("DOWN")))
+                .children((!compact).then(|| div().w(px(82.0)).text_right().child("UP")))
+                .child(div().w(px(78.0)).text_right().child("TOTAL")),
+        );
+
+    div()
+        .w_full()
+        .rounded_xl()
+        .bg(theme::color(theme::BG_SURFACE))
+        .border_1()
+        .border_color(theme::color(theme::BORDER_SUBTLE))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(header)
+        .children(rows)
+}
+
 fn app_usage_row(
     app: &AppUsageEntry,
     max_total_bytes: u64,
     unit: RateUnit,
     show_live_rates: bool,
+    compact: bool,
 ) -> AnyElement {
     let combined = app.total_rx_bytes.saturating_add(app.total_tx_bytes);
     let share_pct = ((combined as f64 / max_total_bytes.max(1) as f64) * 100.0) as f32;
+    let initial = app
+        .name
+        .chars()
+        .find(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "A".to_string());
 
     div()
         .w_full()
         .flex_shrink_0()
-        .p_3()
-        .rounded_lg()
-        .bg(theme::color(theme::BG_SURFACE))
-        .border_1()
+        .px_3p5()
+        .py_2p5()
+        .border_t_1()
         .border_color(theme::color(theme::BORDER_SUBTLE))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap_3()
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .flex_col()
-                .gap_1p5()
+                .flex_row()
+                .items_center()
+                .gap_2p5()
                 .child(
                     div()
+                        .size_7()
+                        .flex_shrink_0()
+                        .rounded_lg()
+                        .bg(theme::color(theme::BG_ELEVATED))
+                        .border_1()
+                        .border_color(theme::color(theme::BORDER))
                         .flex()
-                        .flex_row()
                         .items_center()
-                        .gap_2()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::color(theme::ACCENT_CYAN))
+                        .child(initial),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::color(theme::TEXT_PRIMARY))
-                                .truncate()
-                                .child(app.name.clone()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::color(theme::TEXT_PRIMARY))
+                                        .truncate()
+                                        .child(app.name.clone()),
+                                )
+                                .children((app.active_connections > 0).then(|| {
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(theme::color(theme::BG_ELEVATED))
+                                        .text_xs()
+                                        .text_color(theme::color(theme::TEXT_MUTED))
+                                        .child(format!("{}", app.active_connections))
+                                })),
                         )
-                        .children((app.active_connections > 0).then(|| {
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(theme::color(theme::BG_ELEVATED))
-                                .text_xs()
-                                .text_color(theme::color(theme::TEXT_MUTED))
-                                .child(format!("{} conn", app.active_connections))
-                        })),
-                )
-                .child(charts::usage_bar(
-                    share_pct,
-                    theme::ACCENT_CYAN,
-                    theme::ACCENT_EMERALD,
-                    4.0,
-                )),
+                        .child(charts::usage_bar(
+                            share_pct,
+                            theme::ACCENT_CYAN,
+                            theme::ACCENT_EMERALD,
+                            3.0,
+                        )),
+                ),
         )
         .child(
             div()
@@ -1650,49 +2148,43 @@ fn app_usage_row(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2p5()
+                .gap_3()
                 .text_xs()
-                .children(show_live_rates.then(|| {
+                .children((show_live_rates && !compact).then(|| {
                     div()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(theme::color(theme::BG_ELEVATED))
-                        .text_color(theme::color(theme::TEXT_PRIMARY))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .w(px(138.0))
+                        .text_right()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::color(theme::TEXT_SECONDARY))
                         .child(format!(
-                            "\u{2193} {}  \u{2191} {}",
+                            "\u{2191}{}  \u{2193}{}",
+                            telemetry::format_rate(app.tx_bps, unit),
                             telemetry::format_rate(app.rx_bps, unit),
-                            telemetry::format_rate(app.tx_bps, unit)
                         ))
                 }))
-                .child(
+                .children((!compact).then(|| {
                     div()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(theme::color_alpha(theme::ACCENT_EMERALD, 20))
+                        .w(px(82.0))
+                        .text_right()
                         .text_color(theme::color(theme::ACCENT_EMERALD))
                         .child(format!(
                             "\u{2193} {}",
                             telemetry::format_bytes(app.total_rx_bytes)
-                        )),
-                )
-                .child(
+                        ))
+                }))
+                .children((!compact).then(|| {
                     div()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(theme::color_alpha(theme::ACCENT_AMBER, 20))
+                        .w(px(82.0))
+                        .text_right()
                         .text_color(theme::color(theme::ACCENT_AMBER))
                         .child(format!(
                             "\u{2191} {}",
                             telemetry::format_bytes(app.total_tx_bytes)
-                        )),
-                )
+                        ))
+                }))
                 .child(
                     div()
-                        .min_w(px(70.0))
+                        .w(px(78.0))
                         .text_right()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::color(theme::TEXT_PRIMARY))
@@ -1702,22 +2194,21 @@ fn app_usage_row(
         .into_any_element()
 }
 
-fn adapter_row(nic: &AdapterSnapshot, unit: RateUnit) -> AnyElement {
+fn adapter_row(nic: &AdapterSnapshot, unit: RateUnit, compact: bool) -> AnyElement {
     let status_hex = if nic.is_up {
         theme::STATUS_OK
     } else {
         theme::TEXT_MUTED
     };
-    let status_text = if nic.is_up { "Connected" } else { "Disconnected" };
+    let status_text = if nic.is_up { "Connected" } else { "Offline" };
     let kind_text = if nic.is_physical { "Physical" } else { "Virtual" };
 
     div()
         .w_full()
         .flex_shrink_0()
-        .p_3()
-        .rounded_lg()
-        .bg(theme::color(theme::BG_SURFACE))
-        .border_1()
+        .px_3p5()
+        .py_3()
+        .border_b_1()
         .border_color(theme::color(theme::BORDER_SUBTLE))
         .flex()
         .flex_row()
@@ -1737,6 +2228,7 @@ fn adapter_row(nic: &AdapterSnapshot, unit: RateUnit) -> AnyElement {
                         .flex_row()
                         .items_center()
                         .gap_2()
+                        .child(div().size_2().flex_shrink_0().rounded_full().bg(theme::color(status_hex)))
                         .child(
                             div()
                                 .text_sm()
@@ -1760,7 +2252,7 @@ fn adapter_row(nic: &AdapterSnapshot, unit: RateUnit) -> AnyElement {
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_full()
-                                .bg(theme::color_alpha(status_hex, 26))
+                                .bg(theme::color_alpha(status_hex, 24))
                                 .text_xs()
                                 .text_color(theme::color(status_hex))
                                 .child(status_text),
@@ -1784,10 +2276,22 @@ fn adapter_row(nic: &AdapterSnapshot, unit: RateUnit) -> AnyElement {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2p5()
+                .gap_2()
                 .flex_shrink_0()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
+                .children((!compact).then(|| {
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme::color_alpha(theme::ACCENT_AMBER, 24))
+                        .text_color(theme::color(theme::ACCENT_AMBER))
+                        .child(format!(
+                            "\u{2191} {}",
+                            telemetry::format_rate(nic.tx_bps, unit)
+                        ))
+                }))
                 .child(
                     div()
                         .px_2p5()
@@ -1798,18 +2302,6 @@ fn adapter_row(nic: &AdapterSnapshot, unit: RateUnit) -> AnyElement {
                         .child(format!(
                             "\u{2193} {}",
                             telemetry::format_rate(nic.rx_bps, unit)
-                        )),
-                )
-                .child(
-                    div()
-                        .px_2p5()
-                        .py_1()
-                        .rounded_md()
-                        .bg(theme::color_alpha(theme::ACCENT_AMBER, 24))
-                        .text_color(theme::color(theme::ACCENT_AMBER))
-                        .child(format!(
-                            "\u{2191} {}",
-                            telemetry::format_rate(nic.tx_bps, unit)
                         )),
                 ),
         )
@@ -1891,45 +2383,60 @@ fn segmented_option(
 }
 
 fn option_row(
+    stacked: bool,
     title: &'static str,
     subtitle: &'static str,
     controls: impl IntoElement,
 ) -> impl IntoElement {
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .p_3()
-        .rounded_lg()
-        .bg(theme::color(theme::BG_SURFACE))
-        .border_1()
-        .border_color(theme::color(theme::BORDER_SUBTLE))
+    let label_block = div()
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_4()
+        .flex_col()
+        .gap_0p5()
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::color(theme::TEXT_PRIMARY))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::color(theme::TEXT_MUTED))
-                        .child(subtitle),
-                ),
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::color(theme::TEXT_PRIMARY))
+                .child(title),
         )
-        .child(div().flex_shrink_0().child(controls))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::color(theme::TEXT_MUTED))
+                .child(subtitle),
+        );
+
+    if stacked {
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .p_3()
+            .rounded_lg()
+            .bg(theme::color(theme::BG_SURFACE))
+            .border_1()
+            .border_color(theme::color(theme::BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(label_block)
+            .child(controls)
+    } else {
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .p_3()
+            .rounded_lg()
+            .bg(theme::color(theme::BG_SURFACE))
+            .border_1()
+            .border_color(theme::color(theme::BORDER_SUBTLE))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(label_block.flex_1().min_w_0())
+            .child(div().flex_shrink_0().child(controls))
+    }
 }
 
 fn toggle_setting_row(
@@ -2013,10 +2520,8 @@ fn toggle_setting_row(
         })
 }
 
-fn row_card(body: impl IntoElement) -> impl IntoElement {
-    div()
-        .flex_1()
-        .min_w_0()
+fn responsive_card(stacked: bool, body: impl IntoElement) -> impl IntoElement {
+    let base = div()
         .overflow_hidden()
         .p_4()
         .rounded_xl()
@@ -2024,7 +2529,13 @@ fn row_card(body: impl IntoElement) -> impl IntoElement {
         .border_1()
         .border_color(theme::color(theme::BORDER))
         .shadow(theme::card_shadow())
-        .child(body)
+        .child(body);
+
+    if stacked {
+        base.w_full().flex_shrink_0()
+    } else {
+        base.flex_1().min_w_0()
+    }
 }
 
 fn panel(
@@ -2087,8 +2598,8 @@ fn panel(
 
 fn vital_chip(dot_hex: u32, label: &'static str, value: String) -> impl IntoElement {
     div()
-        .px_3()
-        .py_1p5()
+        .px_2p5()
+        .py_1()
         .rounded_full()
         .bg(theme::color(theme::BG_PANEL))
         .border_1()
@@ -2096,7 +2607,7 @@ fn vital_chip(dot_hex: u32, label: &'static str, value: String) -> impl IntoElem
         .flex()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap_1p5()
         .text_xs()
         .child(div().size_2().rounded_full().bg(theme::color(dot_hex)))
         .child(

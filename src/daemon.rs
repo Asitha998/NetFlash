@@ -428,6 +428,7 @@ pub fn run_daemon() {
     let shared_ipc = Arc::clone(&shared);
     let stop_ipc = Arc::clone(&stop_flag);
     let wake_ipc = Arc::clone(&wake_signal);
+    let app_history_file_ipc = app_history_file.clone();
     let ipc_thread = std::thread::spawn(move || {
         ipc::run_pipe_server(stop_ipc, move |req| match req {
             IpcRequest::FocusDashboard => {
@@ -541,6 +542,19 @@ pub fn run_daemon() {
                 }
                 wake_ipc.wake();
                 widget_hwnd.post_message(WM_APP_CONFIG_CHANGED);
+                IpcResponse::Ok
+            }
+            IpcRequest::ResetAppHistory => {
+                {
+                    let mut guard = shared_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.app_tracker.reset_totals();
+                    let _ = guard.app_history.clear_all(&app_history_file_ipc);
+                    guard.flyout_apps = [FlyoutAppSlot::default(); 4];
+                    guard.flyout_app_count = 0;
+                    guard.app_accum_rx = 0;
+                    guard.app_accum_tx = 0;
+                }
+                widget_hwnd.post_message(WM_APP_UPDATE_METRICS);
                 IpcResponse::Ok
             }
         });

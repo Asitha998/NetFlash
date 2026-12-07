@@ -334,6 +334,51 @@ impl NetFlashDashboard {
         .detach();
     }
 
+    pub(super) fn reset_app_history(&mut self, cx: &mut Context<Self>) {
+        self.live.top_apps.clear();
+        if let Some(ref mut hist) = self.history {
+            hist.app_usage.clear();
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    match ipc::send_request(&IpcRequest::ResetAppHistory) {
+                        Ok(IpcResponse::Ok) => Ok(true),
+                        Ok(IpcResponse::Error(msg)) => Err(msg),
+                        Ok(_) => Ok(true),
+                        Err(_) => {
+                            let mut hist =
+                                PersistentAppHistory::load_from_path(&config::app_history_path());
+                            hist.clear_all(&config::app_history_path())
+                                .map_err(|e| format!("Failed to clear app history: {e}"))?;
+                            Ok(false)
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match outcome {
+                    Ok(daemon_ok) => {
+                        view.connected_to_daemon = daemon_ok;
+                        view.status_message = Some((
+                            "Cleared per-application data usage history.".into(),
+                            true,
+                        ));
+                    }
+                    Err(err_msg) => {
+                        view.status_message = Some((err_msg.into(), false));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -435,11 +480,12 @@ fn apply_dashboard_window_icon() {
 fn apply_dashboard_window_icon() {}
 
 impl Render for NetFlashDashboard {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport_w = f32::from(window.viewport_size().width);
         let body = match self.active_tab {
-            DashboardTab::Overview => self.render_overview().into_any_element(),
-            DashboardTab::History => self.render_history(cx).into_any_element(),
-            DashboardTab::Settings => self.render_settings(cx).into_any_element(),
+            DashboardTab::Overview => self.render_overview(viewport_w).into_any_element(),
+            DashboardTab::History => self.render_history(viewport_w, cx).into_any_element(),
+            DashboardTab::Settings => self.render_settings(viewport_w, cx).into_any_element(),
         };
 
         div()
@@ -451,7 +497,7 @@ impl Render for NetFlashDashboard {
             .overflow_hidden()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
-            .child(self.render_sidebar(cx))
+            .child(self.render_sidebar(viewport_w, cx))
             .child(
                 div()
                     .flex_1()
@@ -460,7 +506,7 @@ impl Render for NetFlashDashboard {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(self.render_top_bar())
+                    .child(self.render_top_bar(viewport_w))
                     .children(self.render_status_banner(cx))
                     .child(body),
             )
@@ -478,7 +524,7 @@ pub fn run_dashboard() {
                     title: Some("NetFlash Dashboard".into()),
                     ..Default::default()
                 }),
-                window_min_size: Some(size(px(940.0), px(640.0))),
+                window_min_size: Some(size(px(760.0), px(540.0))),
                 ..Default::default()
             },
             |window, cx| {

@@ -65,6 +65,7 @@ pub enum IpcRequest {
     GetLiveSnapshot,
     GetHistory { range: HistoryRange },
     UpdateConfig(AppConfig),
+    ResetAppHistory,
 }
 
 /// Responses returned by the daemon Named Pipe server.
@@ -361,6 +362,14 @@ mod tests {
             IpcRequest::GetHistory { range } => assert_eq!(range, HistoryRange::Last7Days),
             other => panic!("unexpected variant: {other:?}"),
         }
+
+        let reset_frame = encode_frame(&IpcRequest::ResetAppHistory).expect("encode reset");
+        let reset_len = decode_frame_len(reset_frame[..4].try_into().unwrap()).expect("len");
+        assert_eq!(reset_len, reset_frame.len() - 4);
+        assert!(matches!(
+            serde_json::from_slice::<IpcRequest>(&reset_frame[4..]).expect("decode reset"),
+            IpcRequest::ResetAppHistory
+        ));
     }
 
     #[test]

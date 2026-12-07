@@ -3,17 +3,17 @@ use gpui::{
     rgb, rgba,
 };
 
-pub const BG_BASE: u32 = 0x070a10;
-pub const BG_SIDEBAR: u32 = 0x0a0f18;
-pub const BG_PANEL: u32 = 0x0f1624;
-pub const BG_PANEL_TOP: u32 = 0x162033;
-pub const BG_SURFACE: u32 = 0x131c2c;
-pub const BG_ELEVATED: u32 = 0x1c273c;
-pub const BG_HOVER: u32 = 0x24334d;
+pub const BG_BASE: u32 = 0x06090f;
+pub const BG_SIDEBAR: u32 = 0x090e17;
+pub const BG_PANEL: u32 = 0x0d1422;
+pub const BG_PANEL_TOP: u32 = 0x131c2e;
+pub const BG_SURFACE: u32 = 0x111927;
+pub const BG_ELEVATED: u32 = 0x1a2538;
+pub const BG_HOVER: u32 = 0x223049;
 
-pub const BORDER: u32 = 0x1f2b40;
-pub const BORDER_SUBTLE: u32 = 0x172030;
-pub const BORDER_HIGHLIGHT: u32 = 0x334766;
+pub const BORDER: u32 = 0x1e293b;
+pub const BORDER_SUBTLE: u32 = 0x151f30;
+pub const BORDER_HIGHLIGHT: u32 = 0x334155;
 
 pub const TEXT_PRIMARY: u32 = 0xf8fafc;
 pub const TEXT_SECONDARY: u32 = 0x94a3b8;

@@ -35,10 +35,98 @@ impl Default for RateUnit {
 /// Taskbar widget color palette aesthetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum WidgetColorStyle {
     #[default]
-    CleanMonochrome,
-    SubtleAccent,
+    CleanMonochrome = 0,
+    SubtleAccent = 1,
+}
+
+/// Font family options for the native Win32 taskbar widget and hover flyout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TaskbarFont {
+    #[default]
+    SegoeUi = 0,
+    Bahnschrift = 1,
+    Consolas = 2,
+    CascadiaMono = 3,
+}
+
+impl TaskbarFont {
+    /// Returns the Windows GDI typeface name.
+    pub const fn face_name(self) -> &'static str {
+        match self {
+            Self::SegoeUi => "Segoe UI",
+            Self::Bahnschrift => "Bahnschrift",
+            Self::Consolas => "Consolas",
+            Self::CascadiaMono => "Cascadia Mono",
+        }
+    }
+
+    /// Returns the human-readable Settings label.
+    pub const fn label(self) -> &'static str {
+        self.face_name()
+    }
+}
+
+/// Font weight options for the native Win32 taskbar widget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TaskbarFontWeight {
+    Light = 0,
+    #[default]
+    Regular = 1,
+    Medium = 2,
+    Semibold = 3,
+    Bold = 4,
+}
+
+impl TaskbarFontWeight {
+    /// Returns the primary Win32 LOGFONT weight for speed and metric values.
+    pub const fn gdi_weight(self) -> i32 {
+        match self {
+            Self::Light => 300,
+            Self::Regular => 400,
+            Self::Medium => 500,
+            Self::Semibold => 600,
+            Self::Bold => 700,
+        }
+    }
+
+    /// Returns a balanced Win32 LOGFONT weight for arrows and secondary labels.
+    pub const fn label_gdi_weight(self) -> i32 {
+        match self {
+            Self::Light => 300,
+            Self::Regular => 400,
+            Self::Medium => 400,
+            Self::Semibold => 500,
+            Self::Bold => 500,
+        }
+    }
+
+    /// Returns the human-readable Settings label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Regular => "Regular",
+            Self::Medium => "Medium",
+            Self::Semibold => "Semibold",
+            Self::Bold => "Bold",
+        }
+    }
+}
+
+/// Vertical or horizontal ordering of upload vs. download speed rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum SpeedRowOrder {
+    #[default]
+    UploadTop = 0,
+    DownloadTop = 1,
 }
 
 /// Persistent user configuration stored in `%APPDATA%\NetFlash\config.toml`.
@@ -51,10 +139,13 @@ pub struct AppConfig {
     pub show_ram: bool,
     pub layout: WidgetLayout,
     pub color_style: WidgetColorStyle,
+    pub speed_order: SpeedRowOrder,
     pub show_hover_flyout: bool,
     pub track_app_usage: bool,
     pub daily_budget_gb: u32,
     pub rate_unit: RateUnit,
+    pub font_family: TaskbarFont,
+    pub font_weight: TaskbarFontWeight,
     pub font_size_px: u8,
     pub background_opacity: u8,
     pub auto_hide_fullscreen: bool,
@@ -72,10 +163,13 @@ impl Default for AppConfig {
             show_ram: false,
             layout: WidgetLayout::CompactTwoLine,
             color_style: WidgetColorStyle::CleanMonochrome,
+            speed_order: SpeedRowOrder::UploadTop,
             show_hover_flyout: true,
             track_app_usage: true,
             daily_budget_gb: 0,
             rate_unit: RateUnit::BytesPerSec,
+            font_family: TaskbarFont::SegoeUi,
+            font_weight: TaskbarFontWeight::Regular,
             font_size_px: 12,
             background_opacity: 82,
             auto_hide_fullscreen: true,
@@ -318,10 +412,13 @@ mod tests {
         assert!(!cfg.show_ram);
         assert_eq!(cfg.layout, WidgetLayout::CompactTwoLine);
         assert_eq!(cfg.color_style, WidgetColorStyle::CleanMonochrome);
+        assert_eq!(cfg.speed_order, SpeedRowOrder::UploadTop);
         assert!(cfg.show_hover_flyout);
         assert!(cfg.track_app_usage);
         assert_eq!(cfg.daily_budget_gb, 0);
         assert_eq!(cfg.rate_unit, RateUnit::BytesPerSec);
+        assert_eq!(cfg.font_family, TaskbarFont::SegoeUi);
+        assert_eq!(cfg.font_weight, TaskbarFontWeight::Regular);
         assert_eq!(cfg.poll_interval_ms, 1000);
         assert!(cfg.auto_hide_fullscreen);
         assert_eq!(cfg.selected_adapter, None);
@@ -363,10 +460,13 @@ mod tests {
             show_ram: true,
             layout: WidgetLayout::SingleLine,
             color_style: WidgetColorStyle::SubtleAccent,
+            speed_order: SpeedRowOrder::DownloadTop,
             show_hover_flyout: false,
             track_app_usage: false,
             daily_budget_gb: 25,
             rate_unit: RateUnit::BitsPerSec,
+            font_family: TaskbarFont::CascadiaMono,
+            font_weight: TaskbarFontWeight::Semibold,
             font_size_px: 14,
             background_opacity: 60,
             auto_hide_fullscreen: false,
@@ -378,6 +478,15 @@ mod tests {
         original.save_to_path(&path).expect("save config");
         let loaded = AppConfig::load_from_path(&path);
         assert_eq!(loaded, original);
+
+        // Verify legacy TOML without font/weight/speed_order loads cleanly with new defaults.
+        let legacy_toml = "show_taskbar_widget = true\nfont_size_px = 13\n";
+        fs::write(&path, legacy_toml).expect("write legacy config");
+        let legacy_loaded = AppConfig::load_from_path(&path);
+        assert_eq!(legacy_loaded.font_size_px, 13);
+        assert_eq!(legacy_loaded.font_family, TaskbarFont::SegoeUi);
+        assert_eq!(legacy_loaded.font_weight, TaskbarFontWeight::Regular);
+        assert_eq!(legacy_loaded.speed_order, SpeedRowOrder::UploadTop);
 
         let _ = fs::remove_dir_all(&dir);
     }
