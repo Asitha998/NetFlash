@@ -32,6 +32,15 @@ impl Default for RateUnit {
     }
 }
 
+/// Taskbar widget color palette aesthetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetColorStyle {
+    #[default]
+    CleanMonochrome,
+    SubtleAccent,
+}
+
 /// Persistent user configuration stored in `%APPDATA%\NetFlash\config.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -41,6 +50,10 @@ pub struct AppConfig {
     pub show_cpu: bool,
     pub show_ram: bool,
     pub layout: WidgetLayout,
+    pub color_style: WidgetColorStyle,
+    pub show_hover_flyout: bool,
+    pub track_app_usage: bool,
+    pub daily_budget_gb: u32,
     pub rate_unit: RateUnit,
     pub font_size_px: u8,
     pub background_opacity: u8,
@@ -58,9 +71,13 @@ impl Default for AppConfig {
             show_cpu: false,
             show_ram: false,
             layout: WidgetLayout::CompactTwoLine,
+            color_style: WidgetColorStyle::CleanMonochrome,
+            show_hover_flyout: true,
+            track_app_usage: true,
+            daily_budget_gb: 0,
             rate_unit: RateUnit::BytesPerSec,
             font_size_px: 12,
-            background_opacity: 78,
+            background_opacity: 82,
             auto_hide_fullscreen: true,
             poll_interval_ms: 1000,
             selected_adapter: None,
@@ -74,6 +91,7 @@ impl AppConfig {
     pub fn sanitized(mut self) -> Self {
         self.font_size_px = self.font_size_px.clamp(10, 16);
         self.background_opacity = self.background_opacity.min(100);
+        self.daily_budget_gb = self.daily_budget_gb.min(1000);
         self.poll_interval_ms = match self.poll_interval_ms {
             0..=750 => 500,
             751..=1500 => 1000,
@@ -153,6 +171,11 @@ pub fn config_path() -> PathBuf {
 /// Returns the full path to `history.jsonl`.
 pub fn history_path() -> PathBuf {
     config_dir().join("history.jsonl")
+}
+
+/// Returns the full path to `app_history.jsonl`.
+pub fn app_history_path() -> PathBuf {
+    config_dir().join("app_history.jsonl")
 }
 
 /// Registers or removes NetFlash from the current user's Windows sign-in Run key.
@@ -294,6 +317,10 @@ mod tests {
         assert!(!cfg.show_cpu);
         assert!(!cfg.show_ram);
         assert_eq!(cfg.layout, WidgetLayout::CompactTwoLine);
+        assert_eq!(cfg.color_style, WidgetColorStyle::CleanMonochrome);
+        assert!(cfg.show_hover_flyout);
+        assert!(cfg.track_app_usage);
+        assert_eq!(cfg.daily_budget_gb, 0);
         assert_eq!(cfg.rate_unit, RateUnit::BytesPerSec);
         assert_eq!(cfg.poll_interval_ms, 1000);
         assert!(cfg.auto_hide_fullscreen);
@@ -309,6 +336,7 @@ mod tests {
             show_ram: false,
             font_size_px: 30,
             background_opacity: 200,
+            daily_budget_gb: 5000,
             poll_interval_ms: 250,
             selected_adapter: Some("   ".to_string()),
             ..AppConfig::default()
@@ -318,6 +346,7 @@ mod tests {
         assert!(cfg.show_network);
         assert_eq!(cfg.font_size_px, 16);
         assert_eq!(cfg.background_opacity, 100);
+        assert_eq!(cfg.daily_budget_gb, 1000);
         assert_eq!(cfg.poll_interval_ms, 500);
         assert_eq!(cfg.selected_adapter, None);
     }
@@ -333,6 +362,10 @@ mod tests {
             show_cpu: true,
             show_ram: true,
             layout: WidgetLayout::SingleLine,
+            color_style: WidgetColorStyle::SubtleAccent,
+            show_hover_flyout: false,
+            track_app_usage: false,
+            daily_budget_gb: 25,
             rate_unit: RateUnit::BitsPerSec,
             font_size_px: 14,
             background_opacity: 60,

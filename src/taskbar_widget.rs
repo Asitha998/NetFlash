@@ -1,15 +1,30 @@
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use arrayvec::ArrayString;
 
-use crate::config::{AppConfig, WidgetLayout};
-use crate::telemetry::{TelemetrySample, format_rate_stack};
+use crate::app_tracker::FlyoutAppSlot;
+use crate::config::{AppConfig, WidgetColorStyle, WidgetLayout};
+use crate::telemetry::{TelemetrySample, format_bytes_stack, format_rate_stack};
+
+/// Lightweight stack-friendly snapshot read by the taskbar pill and hover flyout.
+#[derive(Clone)]
+pub struct WidgetSnapshot {
+    pub config: AppConfig,
+    pub sample: TelemetrySample,
+    pub today_rx_bytes: u64,
+    pub today_tx_bytes: u64,
+    pub top_apps: [FlyoutAppSlot; 4],
+    pub top_app_count: usize,
+}
 
 #[cfg(windows)]
 mod win_widget {
     use super::*;
     use core::ffi::c_void;
-    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
         BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
@@ -31,15 +46,16 @@ mod win_widget {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        FindWindowExW, FindWindowW, GWLP_USERDATA, GetClassNameW, GetForegroundWindow, GetMessageW,
-        GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindowVisible,
-        KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-        RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CREATE,
-        WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_NCDESTROY, WM_SETCURSOR,
-        WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        FindWindowExW, FindWindowW, GWLP_USERDATA, GetClassNameW, GetCursorPos,
+        GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, HCURSOR, HWND_TOPMOST,
+        IDC_ARROW, IDC_HAND, IsWindowVisible, KillTimer, LoadCursorW, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+        UpdateLayeredWindow, WM_APP, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
+        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     pub const WM_APP_UPDATE_METRICS: u32 = WM_APP + 1;
@@ -49,6 +65,7 @@ mod win_widget {
 
     const TIMER_TRAY_POLL: usize = 1;
     const TIMER_DOCK_GUARD: usize = 2;
+    const HOVER_SHOW_DELAY_MS: u128 = 300;
 
     /// Thread-safe `HWND` newtype wrapper for `windows-sys` 0.59 pointer handles.
     #[derive(Clone, Copy)]
@@ -74,7 +91,7 @@ mod win_widget {
     }
 
     pub struct WidgetHooks {
-        pub read_state: Box<dyn FnMut() -> (AppConfig, TelemetrySample)>,
+        pub read_state: Box<dyn FnMut() -> WidgetSnapshot>,
         pub open_dashboard: Box<dyn FnMut()>,
         pub poll_tray_events: Box<dyn FnMut()>,
         pub sync_config_to_menu: Box<dyn FnMut(&AppConfig)>,
@@ -115,7 +132,6 @@ mod win_widget {
 
         fn release_surfaces(&mut self) {
             unsafe {
-                // Delete memory DCs before deleting the bitmaps selected into them.
                 if !self.bg_dc.is_null() {
                     DeleteDC(self.bg_dc);
                     self.bg_dc = core::ptr::null_mut();
@@ -327,7 +343,7 @@ mod win_widget {
             }
             let x0 = x.max(0);
             let y0 = y.max(0);
-            let x1 = (x + tw + 3).min(self.width);
+            let x1 = (x + tw + 4).min(self.width);
             let y1 = (y + th + 2).min(self.height);
             if x0 >= x1 || y0 >= y1 {
                 return tw;
@@ -395,6 +411,7 @@ mod win_widget {
             opacity_pct: u8,
             dpi: u32,
             separator_xs: &[i32],
+            radius_dp: f32,
         ) {
             if self.bg_bits.is_null() || self.width <= 0 || self.height <= 0 {
                 return;
@@ -406,20 +423,16 @@ mod win_widget {
             };
 
             let (fill_r, fill_g, fill_b, border_r, border_g, border_b, base_border_a) = if dark_theme {
-                (15_u32, 22_u32, 36_u32, 46_u32, 64_u32, 92_u32, 180_u32)
+                (22_u32, 25_u32, 31_u32, 68_u32, 76_u32, 92_u32, 130_u32)
             } else {
-                (244_u32, 247_u32, 252_u32, 184_u32, 198_u32, 218_u32, 200_u32)
+                (246_u32, 248_u32, 251_u32, 198_u32, 206_u32, 218_u32, 180_u32)
             };
 
             // Keep interior alpha >= 2 so the whole pill area stays reliably clickable.
-            let fill_a = ((opacity_pct as u32 * 242) / 100).max(2);
-            let border_a = if opacity_pct == 0 {
-                2
-            } else {
-                base_border_a
-            };
+            let fill_a = ((opacity_pct as u32 * 238) / 100).max(2);
+            let border_a = if opacity_pct == 0 { 2 } else { base_border_a };
 
-            let radius = (6.0 * (dpi as f32 / 96.0)).max(4.0);
+            let radius = (radius_dp * (dpi as f32 / 96.0)).max(4.0);
             let half_w = w as f32 * 0.5 - 0.5;
             let half_h = h as f32 * 0.5 - 0.5;
             let inner_w = (half_w - radius).max(0.0);
@@ -440,8 +453,8 @@ mod win_widget {
                         continue;
                     }
 
-                    let border_mix = if sdf > -1.2 {
-                        ((sdf + 1.2) / 1.2).clamp(0.0, 1.0)
+                    let border_mix = if sdf > -1.0 {
+                        ((sdf + 1.0) / 1.0).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
@@ -482,6 +495,58 @@ mod win_widget {
                 }
             }
         }
+
+        fn draw_horizontal_line(&mut self, x0: i32, x1: i32, y: i32, dark_theme: bool) {
+            if self.bg_bits.is_null() || y < 0 || y >= self.height {
+                return;
+            }
+            let px_val: u32 = if dark_theme {
+                0x60_1A_20_28
+            } else {
+                0x80_58_62_70
+            };
+            let w = self.width;
+            let bg_slice = unsafe {
+                core::slice::from_raw_parts_mut(self.bg_bits, (w * self.height) as usize)
+            };
+            let start = x0.max(0);
+            let end = x1.min(w);
+            for x in start..end {
+                bg_slice[(y * w + x) as usize] = px_val;
+            }
+        }
+
+        fn draw_progress_bar(&mut self, x: i32, y: i32, w_bar: i32, h_bar: i32, ratio: f32, dark_theme: bool) {
+            if self.bg_bits.is_null() || w_bar <= 2 || h_bar <= 1 {
+                return;
+            }
+            let bg_slice = unsafe {
+                core::slice::from_raw_parts_mut(
+                    self.bg_bits,
+                    (self.width * self.height) as usize,
+                )
+            };
+            let track_px: u32 = if dark_theme {
+                0xFF_26_2C_38
+            } else {
+                0xFF_DC_E2_EC
+            };
+            let fill_px: u32 = if ratio >= 0.90 {
+                0xFF_E0_5A_5A
+            } else if dark_theme {
+                0xFF_94_A3_B8
+            } else {
+                0xFF_33_41_55
+            };
+            let fill_w = ((w_bar as f32) * ratio.clamp(0.0, 1.0)).round() as i32;
+            for py in y.max(0)..(y + h_bar).min(self.height) {
+                let row = (py * self.width) as usize;
+                for px_x in x.max(0)..(x + w_bar).min(self.width) {
+                    let is_fill = (px_x - x) < fill_w;
+                    bg_slice[row + px_x as usize] = if is_fill { fill_px } else { track_px };
+                }
+            }
+        }
     }
 
     impl Drop for LayeredSurface {
@@ -491,21 +556,349 @@ mod win_widget {
         }
     }
 
+    struct FlyoutWindow {
+        hwnd: HWND,
+        surface: LayeredSurface,
+        is_visible: bool,
+    }
+
+    impl FlyoutWindow {
+        fn create(hinstance: *mut c_void) -> Self {
+            let class_name: Vec<u16> = "NetFlashFlyoutClass\0".encode_utf16().collect();
+            let wc = WNDCLASSEXW {
+                cbSize: core::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(flyout_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: core::ptr::null_mut(),
+                hCursor: core::ptr::null_mut(),
+                hbrBackground: core::ptr::null_mut(),
+                lpszMenuName: core::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+                hIconSm: core::ptr::null_mut(),
+            };
+            unsafe {
+                RegisterClassExW(&wc);
+            }
+            let title: Vec<u16> = "NetFlash Summary\0".encode_utf16().collect();
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TOPMOST
+                        | WS_EX_TRANSPARENT,
+                    class_name.as_ptr(),
+                    title.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    280,
+                    160,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    hinstance,
+                    core::ptr::null(),
+                )
+            };
+            Self {
+                hwnd,
+                surface: LayeredSurface::new(),
+                is_visible: false,
+            }
+        }
+
+        fn hide(&mut self) {
+            if self.is_visible && !self.hwnd.is_null() {
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.is_visible = false;
+            }
+            self.surface.release_surfaces();
+        }
+
+        fn show_and_paint(
+            &mut self,
+            widget_hwnd: HWND,
+            snap: &WidgetSnapshot,
+            dark_theme: bool,
+            dpi: u32,
+        ) {
+            if self.hwnd.is_null() {
+                return;
+            }
+            let mut w_rect: RECT = unsafe { core::mem::zeroed() };
+            if unsafe { GetWindowRect(widget_hwnd, &mut w_rect) } == 0 {
+                return;
+            }
+            let mon = unsafe { MonitorFromWindow(widget_hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut work = RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            };
+            if !mon.is_null() {
+                let mut mi: MONITORINFO = unsafe { core::mem::zeroed() };
+                mi.cbSize = core::mem::size_of::<MONITORINFO>() as u32;
+                if unsafe { GetMonitorInfoW(mon, &mut mi) } != 0 {
+                    work = mi.rcWork;
+                }
+            }
+
+            let scale_w = mul_div(308, dpi as i32, 96);
+            let pad = mul_div(14, dpi as i32, 96);
+            let line_h = mul_div(18, dpi as i32, 96);
+            let row_gap = mul_div(6, dpi as i32, 96);
+
+            let has_budget = snap.config.daily_budget_gb > 0;
+            let app_rows = if snap.config.track_app_usage {
+                snap.top_app_count.max(1)
+            } else {
+                1
+            };
+
+            let mut total_h = pad * 2 + line_h * 3 + row_gap * 3 + mul_div(10, dpi as i32, 96);
+            if has_budget {
+                total_h += line_h + mul_div(10, dpi as i32, 96);
+            }
+            total_h += app_rows as i32 * (line_h + mul_div(4, dpi as i32, 96));
+
+            self.surface.ensure_fonts(dpi, 12);
+            if !self.surface.ensure_size(scale_w, total_h) {
+                return;
+            }
+            self.surface
+                .paint_pill_background(dark_theme, 94, dpi, &[], 10.0);
+
+            let (primary_rgb, muted_rgb) = if dark_theme {
+                ((241, 245, 249), (148, 163, 184))
+            } else {
+                ((15, 23, 42), (100, 116, 139))
+            };
+
+            let mut cur_y = pad;
+            let mut wbuf = [0_u16; 96];
+
+            // Header: NetFlash + Today RX / TX
+            let hdr_len = encode_stack_str(&mut wbuf, "NetFlash");
+            self.surface
+                .draw_text_run(pad, cur_y, &wbuf[..hdr_len], true, primary_rgb);
+
+            let today_rx_s = format_bytes_stack(snap.today_rx_bytes);
+            let today_tx_s = format_bytes_stack(snap.today_tx_bytes);
+            let mut today_line = ArrayString::<64>::new();
+            let _ = write!(
+                today_line,
+                "Today \u{2193} {}  \u{2191} {}",
+                today_rx_s.as_str(),
+                today_tx_s.as_str()
+            );
+            let today_len = encode_stack_str(&mut wbuf, today_line.as_str());
+            let (tw, _) = self.surface.measure_utf16(&wbuf[..today_len], false);
+            self.surface.draw_text_run(
+                (scale_w - pad - tw).max(pad),
+                cur_y,
+                &wbuf[..today_len],
+                false,
+                muted_rgb,
+            );
+            cur_y += line_h + row_gap;
+
+            // Optional daily data budget bar
+            if has_budget {
+                let budget_bytes = (snap.config.daily_budget_gb as u64) * 1024 * 1024 * 1024;
+                let used_bytes = snap.today_rx_bytes.saturating_add(snap.today_tx_bytes);
+                let ratio = (used_bytes as f32 / budget_bytes.max(1) as f32).clamp(0.0, 1.0);
+                let used_s = format_bytes_stack(used_bytes);
+                let mut bud_line = ArrayString::<64>::new();
+                let _ = write!(
+                    bud_line,
+                    "Budget: {} / {} GB ({:.0}%)",
+                    used_s.as_str(),
+                    snap.config.daily_budget_gb,
+                    ratio * 100.0
+                );
+                let blen = encode_stack_str(&mut wbuf, bud_line.as_str());
+                self.surface
+                    .draw_text_run(pad, cur_y, &wbuf[..blen], false, muted_rgb);
+                cur_y += line_h;
+                self.surface.draw_progress_bar(
+                    pad,
+                    cur_y,
+                    scale_w - pad * 2,
+                    mul_div(4, dpi as i32, 96).max(3),
+                    ratio,
+                    dark_theme,
+                );
+                cur_y += mul_div(10, dpi as i32, 96);
+            }
+
+            // Vitals strip: CPU & RAM
+            let mem_used_s = format_bytes_stack(snap.sample.mem_used_bytes);
+            let mem_tot_s = format_bytes_stack(snap.sample.mem_total_bytes);
+            let mut vitals = ArrayString::<80>::new();
+            let _ = write!(
+                vitals,
+                "CPU {:.0}%   \u{2022}   RAM {:.0}% ({} / {})",
+                snap.sample.cpu_pct.clamp(0.0, 100.0),
+                snap.sample.mem_pct.clamp(0.0, 100.0),
+                mem_used_s.as_str(),
+                mem_tot_s.as_str()
+            );
+            let vlen = encode_stack_str(&mut wbuf, vitals.as_str());
+            self.surface
+                .draw_text_run(pad, cur_y, &wbuf[..vlen], false, muted_rgb);
+            cur_y += line_h + mul_div(4, dpi as i32, 96);
+
+            self.surface
+                .draw_horizontal_line(pad, scale_w - pad, cur_y, dark_theme);
+            cur_y += mul_div(7, dpi as i32, 96);
+
+            let sec_len = encode_stack_str(&mut wbuf, "TOP NETWORK APPS");
+            self.surface
+                .draw_text_run(pad, cur_y, &wbuf[..sec_len], true, muted_rgb);
+            cur_y += line_h + mul_div(3, dpi as i32, 96);
+
+            if !snap.config.track_app_usage {
+                let msg_len = encode_stack_str(&mut wbuf, "Per-app tracking disabled in Settings");
+                self.surface
+                    .draw_text_run(pad, cur_y, &wbuf[..msg_len], false, muted_rgb);
+            } else if snap.top_app_count == 0 {
+                let msg_len = encode_stack_str(&mut wbuf, "No active network apps");
+                self.surface
+                    .draw_text_run(pad, cur_y, &wbuf[..msg_len], false, muted_rgb);
+            } else {
+                let unit = snap.config.rate_unit;
+                for i in 0..snap.top_app_count.min(4) {
+                    let app = &snap.top_apps[i];
+                    let nlen = encode_stack_str(&mut wbuf, app.name.as_str());
+                    self.surface
+                        .draw_text_run(pad, cur_y, &wbuf[..nlen], false, primary_rgb);
+
+                    let rx_s = format_rate_stack(app.rx_bps, unit);
+                    let tx_s = format_rate_stack(app.tx_bps, unit);
+                    let tot_s = format_bytes_stack(app.total_bytes);
+                    let mut stats_str = ArrayString::<64>::new();
+                    if app.rx_bps > 0 || app.tx_bps > 0 {
+                        let _ = write!(
+                            stats_str,
+                            "\u{2193}{} \u{2191}{}  \u{2022}  {}",
+                            rx_s.as_str(),
+                            tx_s.as_str(),
+                            tot_s.as_str()
+                        );
+                    } else {
+                        let _ = write!(stats_str, "{}", tot_s.as_str());
+                    }
+                    let slen = encode_stack_str(&mut wbuf, stats_str.as_str());
+                    let (sw, _) = self.surface.measure_utf16(&wbuf[..slen], false);
+                    self.surface.draw_text_run(
+                        (scale_w - pad - sw).max(pad),
+                        cur_y,
+                        &wbuf[..slen],
+                        false,
+                        muted_rgb,
+                    );
+
+                    cur_y += line_h + mul_div(4, dpi as i32, 96);
+                }
+            }
+
+            let gap = mul_div(8, dpi as i32, 96);
+            let center_x = (w_rect.left + w_rect.right) / 2 - scale_w / 2;
+            let dock_x = center_x.clamp(work.left + gap, (work.right - scale_w - gap).max(work.left));
+            let dock_y = if w_rect.top - total_h - gap >= work.top {
+                w_rect.top - total_h - gap
+            } else {
+                (w_rect.bottom + gap).min((work.bottom - total_h - gap).max(work.top))
+            };
+
+            let pt_dest = POINT {
+                x: dock_x,
+                y: dock_y,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let sz = SIZE {
+                cx: scale_w,
+                cy: total_h,
+            };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+
+            unsafe {
+                let screen_dc = GetDC(core::ptr::null_mut());
+                UpdateLayeredWindow(
+                    self.hwnd,
+                    screen_dc,
+                    &pt_dest,
+                    &sz,
+                    self.surface.bg_dc,
+                    &pt_src,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                );
+                ReleaseDC(core::ptr::null_mut(), screen_dc);
+
+                if !self.is_visible {
+                    ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    self.is_visible = true;
+                }
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    dock_x,
+                    dock_y,
+                    scale_w,
+                    total_h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+    }
+
+    unsafe extern "system" fn flyout_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
     struct WidgetWindowData {
         hooks: WidgetHooks,
         surface: LayeredSurface,
+        flyout: FlyoutWindow,
         taskbar_created_msg: u32,
         dark_theme: bool,
         last_rect: (i32, i32, i32, i32),
+        last_paint_hash: u64,
         is_visible: bool,
-        cursor_hand: windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR,
+        hover_since: Option<Instant>,
+        cursor_hand: HCURSOR,
     }
 
     impl WidgetWindowData {
         fn refresh_and_paint(&mut self, hwnd: HWND, sync_menu: bool) {
-            let (cfg, sample) = (self.hooks.read_state)();
+            let snap = (self.hooks.read_state)();
+            let cfg = &snap.config;
+            let sample = &snap.sample;
+
             if sync_menu {
-                (self.hooks.sync_config_to_menu)(&cfg);
+                (self.hooks.sync_config_to_menu)(cfg);
+                if !cfg.show_hover_flyout {
+                    self.hover_since = None;
+                    self.flyout.hide();
+                }
             }
 
             let taskbar_hwnd = find_taskbar_hwnd();
@@ -519,6 +912,10 @@ mod win_widget {
                     }
                     self.is_visible = false;
                 }
+                self.hover_since = None;
+                self.flyout.hide();
+                self.surface.release_surfaces();
+                self.last_paint_hash = 0;
                 return;
             }
 
@@ -533,10 +930,20 @@ mod win_widget {
             let mut ram_label = ArrayString::<16>::new();
             let _ = write!(ram_label, "{:.0}%", sample.mem_pct.clamp(0.0, 100.0));
 
-            let mut rx_wbuf = [0_u16; 40];
-            let rx_len = encode_stack_line(&mut rx_wbuf, "\u{2193} ", rx_rate.as_str());
-            let mut tx_wbuf = [0_u16; 40];
-            let tx_len = encode_stack_line(&mut tx_wbuf, "\u{2191} ", tx_rate.as_str());
+            let mut down_arrow_w = [0_u16; 4];
+            let down_arrow_len = encode_stack_str(&mut down_arrow_w, "\u{2193} ");
+            let mut up_arrow_w = [0_u16; 4];
+            let up_arrow_len = encode_stack_str(&mut up_arrow_w, "\u{2191} ");
+
+            let mut rx_val_w = [0_u16; 32];
+            let rx_val_len = encode_stack_str(&mut rx_val_w, rx_rate.as_str());
+            let mut tx_val_w = [0_u16; 32];
+            let tx_val_len = encode_stack_str(&mut tx_val_w, tx_rate.as_str());
+
+            let mut rx_full_w = [0_u16; 36];
+            let rx_full_len = encode_stack_line(&mut rx_full_w, "\u{2193} ", rx_rate.as_str());
+            let mut tx_full_w = [0_u16; 36];
+            let tx_full_len = encode_stack_line(&mut tx_full_w, "\u{2191} ", tx_rate.as_str());
 
             let mut net_ref_wbuf = [0_u16; 24];
             let net_ref_len = encode_stack_str(
@@ -549,24 +956,23 @@ mod win_widget {
 
             let mut cpu_title_wbuf = [0_u16; 8];
             let cpu_title_len = encode_stack_str(&mut cpu_title_wbuf, "CPU");
+            let mut cpu_prefix_wbuf = [0_u16; 8];
+            let cpu_prefix_len = encode_stack_str(&mut cpu_prefix_wbuf, "CPU ");
             let mut cpu_val_wbuf = [0_u16; 16];
             let cpu_val_len = encode_stack_str(&mut cpu_val_wbuf, cpu_label.as_str());
-            let mut cpu_single_wbuf = [0_u16; 20];
-            let cpu_single_len = encode_stack_line(&mut cpu_single_wbuf, "CPU ", cpu_label.as_str());
 
             let mut ram_title_wbuf = [0_u16; 8];
             let ram_title_len = encode_stack_str(&mut ram_title_wbuf, "RAM");
+            let mut ram_prefix_wbuf = [0_u16; 8];
+            let ram_prefix_len = encode_stack_str(&mut ram_prefix_wbuf, "RAM ");
             let mut ram_val_wbuf = [0_u16; 16];
             let ram_val_len = encode_stack_str(&mut ram_val_wbuf, ram_label.as_str());
-            let mut ram_single_wbuf = [0_u16; 20];
-            let ram_single_len = encode_stack_line(&mut ram_single_wbuf, "RAM ", ram_label.as_str());
 
             let mut pct_ref_wbuf = [0_u16; 8];
             let pct_ref_len = encode_stack_str(&mut pct_ref_wbuf, "100%");
             let mut single_cpu_ref_wbuf = [0_u16; 12];
             let single_cpu_ref_len = encode_stack_str(&mut single_cpu_ref_wbuf, "CPU 100%");
 
-            // Ensure a tiny surface exists so GDI font metrics can be measured cleanly.
             if self.surface.mask_dc.is_null() && !self.surface.ensure_size(120, 36) {
                 return;
             }
@@ -575,19 +981,16 @@ mod win_widget {
             let seg_gap = mul_div(9, dpi as i32, 96);
             let item_gap = mul_div(8, dpi as i32, 96);
 
-            let (_, line_h) = self.surface.measure_utf16(&rx_wbuf[..rx_len], true);
+            let (_, line_h) = self.surface.measure_utf16(&rx_full_w[..rx_full_len], true);
             let line_h = line_h.max(mul_div(14, dpi as i32, 96));
 
             let net_w = if cfg.show_network {
-                let (rw, _) = self.surface.measure_utf16(&rx_wbuf[..rx_len], true);
-                let (tw, _) = self.surface.measure_utf16(&tx_wbuf[..tx_len], true);
+                let (rw, _) = self.surface.measure_utf16(&rx_full_w[..rx_full_len], true);
+                let (tw, _) = self.surface.measure_utf16(&tx_full_w[..tx_full_len], true);
                 let (ref_w, _) = self.surface.measure_utf16(&net_ref_wbuf[..net_ref_len], true);
                 match cfg.layout {
                     WidgetLayout::CompactTwoLine => rw.max(tw).max(ref_w),
-                    WidgetLayout::SingleLine => {
-                        let ref_pair = ref_w * 2 + item_gap;
-                        (rw + item_gap + tw).max(ref_pair)
-                    }
+                    WidgetLayout::SingleLine => (rw + item_gap + tw).max(ref_w * 2 + item_gap),
                 }
             } else {
                 0
@@ -602,9 +1005,10 @@ mod win_widget {
                         t_w.max(v_w).max(r_w)
                     }
                     WidgetLayout::SingleLine => {
-                        let (s_w, _) = self.surface.measure_utf16(&cpu_single_wbuf[..cpu_single_len], true);
-                        let (r_w, _) = self.surface.measure_utf16(&single_cpu_ref_wbuf[..single_cpu_ref_len], true);
-                        s_w.max(r_w)
+                        let (pw, _) = self.surface.measure_utf16(&cpu_prefix_wbuf[..cpu_prefix_len], false);
+                        let (vw, _) = self.surface.measure_utf16(&cpu_val_wbuf[..cpu_val_len], true);
+                        let (rw, _) = self.surface.measure_utf16(&single_cpu_ref_wbuf[..single_cpu_ref_len], true);
+                        (pw + vw).max(rw)
                     }
                 }
             } else {
@@ -620,9 +1024,10 @@ mod win_widget {
                         t_w.max(v_w).max(r_w)
                     }
                     WidgetLayout::SingleLine => {
-                        let (s_w, _) = self.surface.measure_utf16(&ram_single_wbuf[..ram_single_len], true);
-                        let (r_w, _) = self.surface.measure_utf16(&single_cpu_ref_wbuf[..single_cpu_ref_len], true);
-                        s_w.max(r_w)
+                        let (pw, _) = self.surface.measure_utf16(&ram_prefix_wbuf[..ram_prefix_len], false);
+                        let (vw, _) = self.surface.measure_utf16(&ram_val_wbuf[..ram_val_len], true);
+                        let (rw, _) = self.surface.measure_utf16(&single_cpu_ref_wbuf[..single_cpu_ref_len], true);
+                        (pw + vw).max(rw)
                     }
                 }
             } else {
@@ -661,10 +1066,42 @@ mod win_widget {
                 }
             };
 
-            let Some((dock_x, dock_y)) = compute_dock_position(taskbar_hwnd, total_w, desired_h, dpi)
+            let Some((dock_x, dock_y)) =
+                compute_dock_position(taskbar_hwnd, total_w, desired_h, dpi)
             else {
                 return;
             };
+
+            let paint_hash = compute_pill_hash(
+                (dock_x, dock_y, total_w, desired_h),
+                self.dark_theme,
+                dpi,
+                cfg,
+                rx_rate.as_str(),
+                tx_rate.as_str(),
+                cpu_label.as_str(),
+                ram_label.as_str(),
+            );
+
+            if self.is_visible && paint_hash == self.last_paint_hash {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                if self.flyout.is_visible && cfg.show_hover_flyout {
+                    self.flyout
+                        .show_and_paint(hwnd, &snap, self.dark_theme, dpi);
+                }
+                return;
+            }
+            self.last_paint_hash = paint_hash;
 
             if !self.surface.ensure_size(total_w, desired_h) {
                 return;
@@ -694,13 +1131,16 @@ mod win_widget {
                 cfg.background_opacity,
                 dpi,
                 &seps[..sep_count],
+                6.0,
             );
 
-            let (rx_rgb, tx_rgb, label_rgb, cpu_rgb, ram_rgb) = palette_colors(
-                self.dark_theme,
-                sample.cpu_pct,
-                sample.mem_pct,
-            );
+            let (rx_arrow_rgb, rx_val_rgb, tx_arrow_rgb, tx_val_rgb, label_rgb, cpu_rgb, ram_rgb) =
+                palette_colors(
+                    self.dark_theme,
+                    cfg.color_style,
+                    sample.cpu_pct,
+                    sample.mem_pct,
+                );
 
             let mut draw_x = pad_x;
             match cfg.layout {
@@ -710,19 +1150,34 @@ mod win_widget {
                     let y_bot = y_top + line_h + row_gap;
 
                     if cfg.show_network {
-                        self.surface.draw_text_run(
+                        let aw = self.surface.draw_text_run(
                             draw_x,
                             y_top,
-                            &rx_wbuf[..rx_len],
-                            true,
-                            rx_rgb,
+                            &down_arrow_w[..down_arrow_len],
+                            false,
+                            rx_arrow_rgb,
                         );
                         self.surface.draw_text_run(
+                            draw_x + aw,
+                            y_top,
+                            &rx_val_w[..rx_val_len],
+                            true,
+                            rx_val_rgb,
+                        );
+
+                        let aw2 = self.surface.draw_text_run(
                             draw_x,
                             y_bot,
-                            &tx_wbuf[..tx_len],
+                            &up_arrow_w[..up_arrow_len],
+                            false,
+                            tx_arrow_rgb,
+                        );
+                        self.surface.draw_text_run(
+                            draw_x + aw2,
+                            y_bot,
+                            &tx_val_w[..tx_val_len],
                             true,
-                            tx_rgb,
+                            tx_val_rgb,
                         );
                         draw_x += net_w + seg_gap * 2 + 1;
                     }
@@ -763,37 +1218,66 @@ mod win_widget {
                 WidgetLayout::SingleLine => {
                     let y_mid = ((desired_h - line_h) / 2).max(1);
                     if cfg.show_network {
-                        let drawn_rx = self.surface.draw_text_run(
+                        let aw = self.surface.draw_text_run(
                             draw_x,
                             y_mid,
-                            &rx_wbuf[..rx_len],
+                            &down_arrow_w[..down_arrow_len],
+                            false,
+                            rx_arrow_rgb,
+                        );
+                        let vw = self.surface.draw_text_run(
+                            draw_x + aw,
+                            y_mid,
+                            &rx_val_w[..rx_val_len],
                             true,
-                            rx_rgb,
+                            rx_val_rgb,
+                        );
+                        let tx_x = draw_x + aw + vw + item_gap;
+                        let aw2 = self.surface.draw_text_run(
+                            tx_x,
+                            y_mid,
+                            &up_arrow_w[..up_arrow_len],
+                            false,
+                            tx_arrow_rgb,
                         );
                         self.surface.draw_text_run(
-                            draw_x + drawn_rx + item_gap,
+                            tx_x + aw2,
                             y_mid,
-                            &tx_wbuf[..tx_len],
+                            &tx_val_w[..tx_val_len],
                             true,
-                            tx_rgb,
+                            tx_val_rgb,
                         );
                         draw_x += net_w + seg_gap * 2 + 1;
                     }
                     if cfg.show_cpu {
-                        self.surface.draw_text_run(
+                        let pw = self.surface.draw_text_run(
                             draw_x,
                             y_mid,
-                            &cpu_single_wbuf[..cpu_single_len],
+                            &cpu_prefix_wbuf[..cpu_prefix_len],
+                            false,
+                            label_rgb,
+                        );
+                        self.surface.draw_text_run(
+                            draw_x + pw,
+                            y_mid,
+                            &cpu_val_wbuf[..cpu_val_len],
                             true,
                             cpu_rgb,
                         );
                         draw_x += cpu_w + seg_gap * 2 + 1;
                     }
                     if cfg.show_ram {
-                        self.surface.draw_text_run(
+                        let pw = self.surface.draw_text_run(
                             draw_x,
                             y_mid,
-                            &ram_single_wbuf[..ram_single_len],
+                            &ram_prefix_wbuf[..ram_prefix_len],
+                            false,
+                            label_rgb,
+                        );
+                        self.surface.draw_text_run(
+                            draw_x + pw,
+                            y_mid,
+                            &ram_val_wbuf[..ram_val_len],
                             true,
                             ram_rgb,
                         );
@@ -862,36 +1346,158 @@ mod win_widget {
                     );
                 }
             }
+
+            if self.flyout.is_visible && cfg.show_hover_flyout {
+                self.flyout
+                    .show_and_paint(hwnd, &snap, self.dark_theme, dpi);
+            }
+        }
+
+        fn update_hover_state(&mut self, hwnd: HWND) {
+            if self.hover_since.is_none() && !self.flyout.is_visible {
+                return;
+            }
+            let mut pt: POINT = unsafe { core::mem::zeroed() };
+            let mut w_rect: RECT = unsafe { core::mem::zeroed() };
+            let inside = unsafe {
+                GetCursorPos(&mut pt) != 0
+                    && GetWindowRect(hwnd, &mut w_rect) != 0
+                    && pt.x >= w_rect.left
+                    && pt.x <= w_rect.right
+                    && pt.y >= w_rect.top
+                    && pt.y <= w_rect.bottom
+            };
+
+            if !inside {
+                self.hover_since = None;
+                self.flyout.hide();
+                return;
+            }
+
+            if !self.flyout.is_visible {
+                if let Some(started) = self.hover_since {
+                    if started.elapsed().as_millis() >= HOVER_SHOW_DELAY_MS {
+                        let snap = (self.hooks.read_state)();
+                        if snap.config.show_hover_flyout && self.is_visible {
+                            let dpi = window_dpi(hwnd);
+                            self.flyout
+                                .show_and_paint(hwnd, &snap, self.dark_theme, dpi);
+                        } else {
+                            self.hover_since = None;
+                        }
+                    }
+                }
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn compute_pill_hash(
+        rect: (i32, i32, i32, i32),
+        dark_theme: bool,
+        dpi: u32,
+        cfg: &AppConfig,
+        rx: &str,
+        tx: &str,
+        cpu: &str,
+        ram: &str,
+    ) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&rect.0.to_ne_bytes());
+        mix(&rect.1.to_ne_bytes());
+        mix(&rect.2.to_ne_bytes());
+        mix(&rect.3.to_ne_bytes());
+        mix(&[
+            dark_theme as u8,
+            cfg.show_network as u8,
+            cfg.show_cpu as u8,
+            cfg.show_ram as u8,
+            cfg.layout as u8,
+            cfg.color_style as u8,
+            cfg.font_size_px,
+            cfg.background_opacity,
+        ]);
+        mix(&dpi.to_ne_bytes());
+        mix(rx.as_bytes());
+        mix(&[0xff]);
+        mix(tx.as_bytes());
+        mix(&[0xff]);
+        mix(cpu.as_bytes());
+        mix(&[0xff]);
+        mix(ram.as_bytes());
+        h
+    }
+
+    #[allow(clippy::type_complexity)]
     fn palette_colors(
         dark_theme: bool,
+        style: WidgetColorStyle,
         cpu_pct: f32,
         mem_pct: f32,
-    ) -> ((u8, u8, u8), (u8, u8, u8), (u8, u8, u8), (u8, u8, u8), (u8, u8, u8)) {
-        let cpu_rgb = if cpu_pct >= 85.0 {
-            (239, 68, 68)
-        } else if cpu_pct >= 70.0 {
-            (245, 158, 11)
-        } else if dark_theme {
-            (56, 189, 248)
-        } else {
-            (2, 132, 199)
-        };
-        let ram_rgb = if mem_pct >= 85.0 {
-            (239, 68, 68)
-        } else if mem_pct >= 70.0 {
-            (245, 158, 11)
-        } else if dark_theme {
-            (167, 139, 250)
-        } else {
-            (109, 40, 217)
-        };
-        if dark_theme {
-            ((52, 211, 153), (245, 158, 11), (148, 163, 184), cpu_rgb, ram_rgb)
-        } else {
-            ((5, 150, 105), (217, 119, 6), (71, 85, 105), cpu_rgb, ram_rgb)
+    ) -> (
+        (u8, u8, u8),
+        (u8, u8, u8),
+        (u8, u8, u8),
+        (u8, u8, u8),
+        (u8, u8, u8),
+        (u8, u8, u8),
+        (u8, u8, u8),
+    ) {
+        match style {
+            WidgetColorStyle::CleanMonochrome => {
+                let (label, primary, crit) = if dark_theme {
+                    ((148, 163, 184), (241, 245, 249), (248, 113, 113))
+                } else {
+                    ((100, 116, 139), (15, 23, 42), (220, 38, 38))
+                };
+                let cpu_val = if cpu_pct >= 92.0 { crit } else { primary };
+                let ram_val = if mem_pct >= 92.0 { crit } else { primary };
+                (label, primary, label, primary, label, cpu_val, ram_val)
+            }
+            WidgetColorStyle::SubtleAccent => {
+                let (rx_c, tx_c, lbl, cpu_base, ram_base, warn, crit) = if dark_theme {
+                    (
+                        (110, 231, 183),
+                        (252, 211, 77),
+                        (148, 163, 184),
+                        (125, 211, 252),
+                        (196, 181, 253),
+                        (251, 191, 36),
+                        (248, 113, 113),
+                    )
+                } else {
+                    (
+                        (5, 150, 105),
+                        (180, 83, 9),
+                        (100, 116, 139),
+                        (3, 105, 161),
+                        (109, 40, 217),
+                        (217, 119, 6),
+                        (220, 38, 38),
+                    )
+                };
+                let cpu_val = if cpu_pct >= 88.0 {
+                    crit
+                } else if cpu_pct >= 72.0 {
+                    warn
+                } else {
+                    cpu_base
+                };
+                let ram_val = if mem_pct >= 88.0 {
+                    crit
+                } else if mem_pct >= 72.0 {
+                    warn
+                } else {
+                    ram_base
+                };
+                (rx_c, rx_c, tx_c, tx_c, lbl, cpu_val, ram_val)
+            }
         }
     }
 
@@ -1002,7 +1608,8 @@ mod win_widget {
             )
         };
         let mut tray_rect: RECT = unsafe { core::mem::zeroed() };
-        let has_tray = !tray_hwnd.is_null() && unsafe { GetWindowRect(tray_hwnd, &mut tray_rect) } != 0;
+        let has_tray =
+            !tray_hwnd.is_null() && unsafe { GetWindowRect(tray_hwnd, &mut tray_rect) } != 0;
 
         let tb_w = tb_rect.right - tb_rect.left;
         let tb_h = tb_rect.bottom - tb_rect.top;
@@ -1129,9 +1736,9 @@ mod win_widget {
             "Progman",
             "WorkerW",
         ];
-        shell_classes.iter().any(|name| {
-            name.encode_utf16().eq(class_utf16.iter().copied())
-        })
+        shell_classes
+            .iter()
+            .any(|name| name.encode_utf16().eq(class_utf16.iter().copied()))
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -1155,6 +1762,7 @@ mod win_widget {
 
         if msg == data.taskbar_created_msg && data.taskbar_created_msg != 0 {
             data.last_rect = (0, 0, 0, 0);
+            data.last_paint_hash = 0;
             data.refresh_and_paint(hwnd, false);
             return 0;
         }
@@ -1176,7 +1784,15 @@ mod win_widget {
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
+            WM_MOUSEMOVE => {
+                if data.hover_since.is_none() {
+                    data.hover_since = Some(Instant::now());
+                }
+                0
+            }
             WM_LBUTTONUP => {
+                data.hover_since = None;
+                data.flyout.hide();
                 (data.hooks.open_dashboard)();
                 0
             }
@@ -1189,29 +1805,40 @@ mod win_widget {
                 0
             }
             WM_APP_CONFIG_CHANGED => {
+                data.last_paint_hash = 0;
                 data.refresh_and_paint(hwnd, true);
                 0
             }
             WM_SETTINGCHANGE => {
                 data.dark_theme = is_taskbar_dark_theme();
                 data.last_rect = (0, 0, 0, 0);
+                data.last_paint_hash = 0;
                 data.refresh_and_paint(hwnd, false);
                 0
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 data.last_rect = (0, 0, 0, 0);
+                data.last_paint_hash = 0;
                 data.refresh_and_paint(hwnd, false);
                 0
             }
             WM_TIMER => {
                 if wparam == TIMER_TRAY_POLL {
                     (data.hooks.poll_tray_events)();
+                    data.update_hover_state(hwnd);
                 } else if wparam == TIMER_DOCK_GUARD {
                     data.refresh_and_paint(hwnd, false);
                 }
                 0
             }
             WM_APP_QUIT => {
+                data.flyout.hide();
+                if !data.flyout.hwnd.is_null() {
+                    unsafe {
+                        DestroyWindow(data.flyout.hwnd);
+                    }
+                    data.flyout.hwnd = core::ptr::null_mut();
+                }
                 unsafe {
                     DestroyWindow(hwnd);
                 }
@@ -1266,13 +1893,18 @@ mod win_widget {
         }
 
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_created_w.as_ptr()) };
+        let flyout = FlyoutWindow::create(hinstance);
+
         let data = Box::new(WidgetWindowData {
             hooks,
             surface: LayeredSurface::new(),
+            flyout,
             taskbar_created_msg,
             dark_theme: is_taskbar_dark_theme(),
             last_rect: (0, 0, 0, 0),
+            last_paint_hash: 0,
             is_visible: false,
+            hover_since: None,
             cursor_hand: hand,
         });
         let data_raw = Box::into_raw(data);
@@ -1296,7 +1928,12 @@ mod win_widget {
 
         if hwnd.is_null() {
             unsafe {
-                drop(Box::from_raw(data_raw));
+                let mut boxed = Box::from_raw(data_raw);
+                if !boxed.flyout.hwnd.is_null() {
+                    DestroyWindow(boxed.flyout.hwnd);
+                    boxed.flyout.hwnd = core::ptr::null_mut();
+                }
+                drop(boxed);
             }
             return Err("CreateWindowExW failed for taskbar widget".to_string());
         }
@@ -1342,7 +1979,7 @@ mod win_widget {
     }
 
     pub struct WidgetHooks {
-        pub read_state: Box<dyn FnMut() -> (AppConfig, TelemetrySample)>,
+        pub read_state: Box<dyn FnMut() -> WidgetSnapshot>,
         pub open_dashboard: Box<dyn FnMut()>,
         pub poll_tray_events: Box<dyn FnMut()>,
         pub sync_config_to_menu: Box<dyn FnMut(&AppConfig)>,

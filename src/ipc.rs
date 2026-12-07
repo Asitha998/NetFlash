@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::app_tracker::AppUsageEntry;
 use crate::config::AppConfig;
 use crate::telemetry::{AdapterSnapshot, HistoryBucket, SessionStats, TelemetrySample};
 
@@ -28,6 +29,7 @@ impl Default for HistoryRange {
 
 /// Real-time telemetry bundle served to the dashboard every tick.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LiveSnapshot {
     pub sample: TelemetrySample,
     pub stats: SessionStats,
@@ -35,14 +37,20 @@ pub struct LiveSnapshot {
     pub config: AppConfig,
     pub uptime_secs: u64,
     pub recent_samples: Vec<TelemetrySample>,
+    pub today_rx_bytes: u64,
+    pub today_tx_bytes: u64,
+    pub top_apps: Vec<AppUsageEntry>,
+    pub exact_app_counters: bool,
 }
 
 /// Aggregated traffic and session history returned on History view queries.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HistoryPayload {
     pub range: HistoryRange,
     pub buckets: Vec<HistoryBucket>,
     pub session_samples: Vec<TelemetrySample>,
+    pub app_usage: Vec<AppUsageEntry>,
     pub total_rx_bytes: u64,
     pub total_tx_bytes: u64,
     pub peak_rx_bps: u64,

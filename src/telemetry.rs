@@ -223,6 +223,8 @@ pub struct TelemetryCollector {
     last_sample_instant: Option<Instant>,
     started_at: Instant,
     pub ring: SampleRingBuffer,
+    pub last_rx_delta: u64,
+    pub last_tx_delta: u64,
     pending_rx_bytes: u64,
     pending_tx_bytes: u64,
     pending_max_rx_bps: u64,
@@ -246,6 +248,8 @@ impl TelemetryCollector {
             last_sample_instant: None,
             started_at: now,
             ring: SampleRingBuffer::new(),
+            last_rx_delta: 0,
+            last_tx_delta: 0,
             pending_rx_bytes: 0,
             pending_tx_bytes: 0,
             pending_max_rx_bps: 0,
@@ -283,12 +287,22 @@ impl TelemetryCollector {
         };
         self.ring.push(sample);
 
+        self.last_rx_delta = rx_delta;
+        self.last_tx_delta = tx_delta;
         self.pending_rx_bytes = self.pending_rx_bytes.saturating_add(rx_delta);
         self.pending_tx_bytes = self.pending_tx_bytes.saturating_add(tx_delta);
         self.pending_max_rx_bps = self.pending_max_rx_bps.max(rx_bps);
         self.pending_max_tx_bps = self.pending_max_tx_bps.max(tx_bps);
 
         sample
+    }
+
+    pub fn unflushed_rx_bytes(&self) -> u64 {
+        self.pending_rx_bytes
+    }
+
+    pub fn unflushed_tx_bytes(&self) -> u64 {
+        self.pending_tx_bytes
     }
 
     /// Consumes accumulated deltas since the last persistent history flush.
@@ -932,6 +946,18 @@ impl PersistentHistory {
     /// Aggregates `days` daily buckets ending on today's local date.
     pub fn aggregate_last_n_days(&self, now_unix: u64, days: usize) -> Vec<HistoryBucket> {
         aggregate_last_n_days_with_offset(&self.records, now_unix, days, local_utc_offset_secs())
+    }
+
+    /// Returns cumulative `(rx_bytes, tx_bytes)` transferred during the current local calendar day.
+    pub fn today_totals(&self, now_unix: u64) -> (u64, u64) {
+        let buckets = self.aggregate_today_hourly(now_unix);
+        let mut rx = 0_u64;
+        let mut tx = 0_u64;
+        for b in buckets {
+            rx = rx.saturating_add(b.rx_bytes);
+            tx = tx.saturating_add(b.tx_bytes);
+        }
+        (rx, tx)
     }
 }
 

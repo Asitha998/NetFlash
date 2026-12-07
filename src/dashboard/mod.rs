@@ -2,6 +2,9 @@ mod charts;
 mod theme;
 mod views;
 
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,11 +13,15 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 
+use crate::app_tracker::PersistentAppHistory;
 use crate::config::{self, AppConfig};
 use crate::ipc::{
     self, HistoryPayload, HistoryRange, IpcRequest, IpcResponse, LiveSnapshot,
 };
-use crate::telemetry::{PersistentHistory, RING_CAPACITY, TelemetryCollector, aggregate_last_hour_buckets, current_unix_secs};
+use crate::telemetry::{
+    PersistentHistory, RING_CAPACITY, TelemetryCollector, aggregate_last_hour_buckets,
+    current_unix_secs,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DashboardTab {
@@ -52,6 +59,8 @@ impl NetFlashDashboard {
             Ok(IpcResponse::Live(snapshot)) => (snapshot, true),
             _ => {
                 let sample = fallback.poll(initial_cfg.selected_adapter.as_deref());
+                let hist = PersistentHistory::load_from_path(&config::history_path());
+                let (today_rx, today_tx) = hist.today_totals(current_unix_secs());
                 let snap = LiveSnapshot {
                     sample,
                     stats: fallback.ring.session_stats(),
@@ -59,6 +68,10 @@ impl NetFlashDashboard {
                     config: initial_cfg.clone(),
                     uptime_secs: fallback.uptime_secs(),
                     recent_samples: fallback.ring.copy_recent(120),
+                    today_rx_bytes: today_rx,
+                    today_tx_bytes: today_tx,
+                    top_apps: Vec::new(),
+                    exact_app_counters: false,
                 };
                 (snap, false)
             }
@@ -69,10 +82,7 @@ impl NetFlashDashboard {
             range: HistoryRange::LastHour,
         }) {
             Ok(IpcResponse::History(payload)) => Some(payload),
-            _ => Some(build_standalone_history(
-                &fallback,
-                HistoryRange::LastHour,
-            )),
+            _ => Some(build_standalone_history(&fallback, HistoryRange::LastHour)),
         };
 
         let fallback_collector = Arc::new(Mutex::new(fallback));
@@ -122,6 +132,9 @@ impl NetFlashDashboard {
                                     fallback_ref.lock().unwrap_or_else(|e| e.into_inner());
                                 let sample = guard.poll(cfg_adapter.as_deref());
                                 let cfg = AppConfig::load();
+                                let hist =
+                                    PersistentHistory::load_from_path(&config::history_path());
+                                let (today_rx, today_tx) = hist.today_totals(current_unix_secs());
                                 let snap = LiveSnapshot {
                                     sample,
                                     stats: guard.ring.session_stats(),
@@ -129,6 +142,10 @@ impl NetFlashDashboard {
                                     config: cfg,
                                     uptime_secs: guard.uptime_secs(),
                                     recent_samples: guard.ring.copy_recent(120),
+                                    today_rx_bytes: today_rx,
+                                    today_tx_bytes: today_tx,
+                                    top_apps: Vec::new(),
+                                    exact_app_counters: false,
                                 };
                                 (snap, false)
                             }
@@ -215,6 +232,63 @@ impl NetFlashDashboard {
         .detach();
     }
 
+    pub(super) fn export_history_csv(&mut self, cx: &mut Context<Self>) {
+        let Some(ref hist) = self.history else {
+            self.status_message = Some(("No history data loaded yet to export.".into(), false));
+            cx.notify();
+            return;
+        };
+
+        let target_dir = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(|p| PathBuf::from(p).join("Downloads"))
+            .filter(|p| p.exists())
+            .unwrap_or_else(config::config_dir);
+
+        let filename = match hist.range {
+            HistoryRange::LastHour => "netflash-history-1h.csv",
+            HistoryRange::TodayHourly => "netflash-history-today.csv",
+            HistoryRange::Last7Days => "netflash-history-7d.csv",
+            HistoryRange::Last30Days => "netflash-history-30d.csv",
+        };
+        let path = target_dir.join(filename);
+
+        let mut csv = String::from(
+            "Section,NameOrBucket,DownloadBytes,UploadBytes,PeakOrLiveRxBps,PeakOrLiveTxBps,Connections\n",
+        );
+        for b in &hist.buckets {
+            csv.push_str(&format!(
+                "TrafficBucket,\"{}\",{},{},{},{},0\n",
+                b.label.replace('"', "\"\""),
+                b.rx_bytes,
+                b.tx_bytes,
+                b.peak_rx_bps,
+                b.peak_tx_bps
+            ));
+        }
+        for app in &hist.app_usage {
+            csv.push_str(&format!(
+                "Application,\"{}\",{},{},{},{},{}\n",
+                app.name.replace('"', "\"\""),
+                app.total_rx_bytes,
+                app.total_tx_bytes,
+                app.rx_bps,
+                app.tx_bps,
+                app.active_connections
+            ));
+        }
+
+        let res = std::fs::create_dir_all(&target_dir)
+            .and_then(|_| File::create(&path))
+            .and_then(|mut f| f.write_all(csv.as_bytes()));
+
+        self.status_message = Some(match res {
+            Ok(()) => (format!("Exported CSV to {}", path.display()).into(), true),
+            Err(err) => (format!("CSV export failed: {err}").into(), false),
+        });
+        cx.notify();
+    }
+
     pub(super) fn apply_config_change(&mut self, new_cfg: AppConfig, cx: &mut Context<Self>) {
         let clean = new_cfg.sanitized();
         let prev_startup = self.config.launch_at_startup;
@@ -288,6 +362,8 @@ impl NetFlashDashboard {
 fn build_standalone_history(collector: &TelemetryCollector, range: HistoryRange) -> HistoryPayload {
     let now_unix = current_unix_secs();
     let persistent = PersistentHistory::load_from_path(&config::history_path());
+    let app_persistent = PersistentAppHistory::load_from_path(&config::app_history_path());
+
     let (buckets, session_samples) = match range {
         HistoryRange::LastHour => {
             let samples = collector.ring.copy_recent(RING_CAPACITY);
@@ -319,16 +395,44 @@ fn build_standalone_history(collector: &TelemetryCollector, range: HistoryRange)
         peak_tx_bps = peak_tx_bps.max(b.peak_tx_bps);
     }
 
+    let app_usage = app_persistent.aggregate_for_range(range, &[], now_unix);
+
     HistoryPayload {
         range,
         buckets,
         session_samples,
+        app_usage,
         total_rx_bytes,
         total_tx_bytes,
         peak_rx_bps,
         peak_tx_bps,
     }
 }
+
+#[cfg(windows)]
+fn apply_dashboard_window_icon() {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, ICON_BIG, ICON_SMALL, LoadIconW, SendMessageW, WM_SETICON,
+    };
+
+    let title_w: Vec<u16> = "NetFlash Dashboard\0".encode_utf16().collect();
+    let hwnd = unsafe { FindWindowW(core::ptr::null(), title_w.as_ptr()) };
+    if hwnd.is_null() {
+        return;
+    }
+    let hinst = unsafe { GetModuleHandleW(core::ptr::null()) };
+    let hicon = unsafe { LoadIconW(hinst, 1_usize as *const u16) };
+    if !hicon.is_null() {
+        unsafe {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, hicon as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, hicon as isize);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_dashboard_window_icon() {}
 
 impl Render for NetFlashDashboard {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -384,6 +488,8 @@ pub fn run_dashboard() {
             },
         )
         .expect("failed to open NetFlash Dashboard window");
+
+        apply_dashboard_window_icon();
 
         cx.on_window_closed(|cx| {
             cx.quit();

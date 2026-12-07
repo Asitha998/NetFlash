@@ -15,11 +15,12 @@ NetFlash splits background monitoring from GPU rendering inside one binary so cl
 
 The taskbar pill and on-demand dashboard provide real-time and historical telemetry:
 
-- **Taskbar speed pill:** Renders live download and upload throughput next to the Windows system tray, matches Windows light and dark taskbar themes, scales with Per-Monitor DPI v2, and hides automatically when fullscreen applications run.
-- **System tray menu:** Lets you open the dashboard, toggle the taskbar pill, toggle optional **CPU** and **RAM** segments, toggle launch at Windows sign-in, or quit the daemon.
-- **Overview view:** Displays live download and upload hero cards, an overlaid smooth Bezier spline waveform, 270-degree GPU radial gauges for CPU and physical RAM, and an active network adapter table.
-- **History view:** Switches between **Last Hour (1s)**, **Today (Hourly)**, **7 Days**, and **30 Days** buckets stored in `%APPDATA%\NetFlash\history.jsonl`, alongside session CPU and RAM load trends.
-- **Settings view:** Persists changes atomically to `%APPDATA%\NetFlash\config.toml` and pushes updates to the running daemon and taskbar widget in real time.
+- **Taskbar speed pill:** Renders live download and upload throughput in a clean monochrome Windows 11 pill next to the system tray (with optional pastel accents), scales with Per-Monitor DPI v2, skips idle GDI repaints, and hides automatically when fullscreen applications run.
+- **Taskbar hover summary:** Displays today's network totals, optional daily budget progress, CPU and RAM vitals, and top active network apps when hovering the taskbar pill, freeing its surface memory when closed.
+- **System tray menu:** Lets you open the dashboard, toggle the taskbar pill, toggle optional **CPU** and **RAM** segments, toggle the hover summary flyout, toggle launch at Windows sign-in, or quit the daemon.
+- **Overview view:** Displays live download and upload hero cards, optional daily budget tracker, a smooth Bezier spline waveform, 270-degree GPU radial gauges for CPU and RAM, live per-application network traffic, and an active adapter table.
+- **History view:** Switches between **Last Hour (1s)**, **Today (Hourly)**, **7 Days**, and **30 Days** buckets stored in `%APPDATA%\NetFlash\history.jsonl` and `%APPDATA%\NetFlash\app_history.jsonl`, ranks per-application data usage, and exports CSV reports.
+- **Settings view:** Persists changes atomically to `%APPDATA%\NetFlash\config.toml` and pushes updates to the running daemon and taskbar widget in real time, including toggles to disable hover summary or per-app tracking for minimal CPU and RAM usage.
 
 ## Project structure
 
@@ -30,10 +31,12 @@ Each file in the repository isolates one component of the application or build p
 | `Cargo.toml` | Crate manifest (`edition = "2024"`), minimal `windows-sys` features, and stripped LTO release profile |
 | `.cargo/config.toml` | Statically links the MSVC C runtime (`+crt-static`) for standalone portability |
 | `.github/workflows/build-portable-exe.yml` | Runs `cargo test` and builds `netflash.exe` on `windows-latest` |
+| `build.rs` | Procedurally generates and embeds the multi-size minimalist `.ico` resource into `netflash.exe` |
 | `build-portable.ps1` | Locates Windows SDK `fxc.exe`, runs tests, and outputs `dist\netflash.exe` locally |
 | `src/main.rs` | Routes startup between daemon mode and `--dashboard` mode with `windows_subsystem = "windows"` |
 | `src/config.rs` | Manages `AppConfig`, atomic TOML persistence, and the `HKCU\...\Run` startup entry |
 | `src/telemetry.rs` | Polls `GetIfTable2`, `GetSystemTimes`, and `GlobalMemoryStatusEx` with zero steady-state allocations |
+| `src/app_tracker.rs` | Attributes live and historical network usage across active processes using IP Helper and process I/O counters |
 | `src/ipc.rs` | Implements length-prefixed JSON framing over Windows Named Pipes |
 | `src/taskbar_widget.rs` | Manages the DPI-aware layered Win32 taskbar window and anti-aliased GDI text composition |
 | `src/daemon.rs` | Coordinates the singleton mutex, tray icon, polling thread, pipe server, and dashboard launcher |

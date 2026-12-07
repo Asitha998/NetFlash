@@ -1,0 +1,1213 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+
+use arrayvec::ArrayString;
+use serde::{Deserialize, Serialize};
+
+use crate::ipc::HistoryRange;
+use crate::telemetry::{current_unix_secs, local_utc_offset_secs};
+
+const MAX_PID_SLOTS: usize = 128;
+const MAX_ESTATS_SLOTS: usize = 256;
+
+/// Per-application live and cumulative network usage entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppUsageEntry {
+    pub name: String,
+    pub active_connections: u32,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub total_rx_bytes: u64,
+    pub total_tx_bytes: u64,
+}
+
+/// Compact stack-allocated row passed to the Win32 taskbar hover flyout.
+#[derive(Clone, Copy, Default)]
+pub struct FlyoutAppSlot {
+    pub name: ArrayString<48>,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PidSlot {
+    active: bool,
+    seen_tick: u32,
+    pid: u32,
+    name: ArrayString<48>,
+    prev_read_io: u64,
+    prev_write_io: u64,
+    estats_rx_delta: u64,
+    estats_tx_delta: u64,
+    io_rx_delta: u64,
+    io_tx_delta: u64,
+    active_conns: u32,
+}
+
+impl Default for PidSlot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            seen_tick: 0,
+            pid: 0,
+            name: ArrayString::new(),
+            prev_read_io: 0,
+            prev_write_io: 0,
+            estats_rx_delta: 0,
+            estats_tx_delta: 0,
+            io_rx_delta: 0,
+            io_tx_delta: 0,
+            active_conns: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct EstatsSlot {
+    active: bool,
+    seen_tick: u32,
+    conn_hash: u64,
+    prev_in: u64,
+    prev_out: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AppAccum {
+    name: String,
+    active_connections: u32,
+    rx_bps: u64,
+    tx_bps: u64,
+    session_rx_bytes: u64,
+    session_tx_bytes: u64,
+    pending_rx_bytes: u64,
+    pending_tx_bytes: u64,
+}
+
+/// Adaptive, low-overhead per-application network tracker.
+pub struct AppNetworkTracker {
+    pid_slots: Box<[PidSlot; MAX_PID_SLOTS]>,
+    estats_slots: Box<[EstatsSlot; MAX_ESTATS_SLOTS]>,
+    scratch_buf: Vec<u8>,
+    apps: BTreeMap<String, AppAccum>,
+    tick_id: u32,
+    pub exact_counters: bool,
+    estats_forbidden: bool,
+}
+
+impl AppNetworkTracker {
+    pub fn new() -> Self {
+        let mut pids = Vec::with_capacity(MAX_PID_SLOTS);
+        pids.resize(MAX_PID_SLOTS, PidSlot::default());
+        let pid_slots: Box<[PidSlot; MAX_PID_SLOTS]> = pids
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+
+        let mut estats = Vec::with_capacity(MAX_ESTATS_SLOTS);
+        estats.resize(MAX_ESTATS_SLOTS, EstatsSlot::default());
+        let estats_slots: Box<[EstatsSlot; MAX_ESTATS_SLOTS]> = estats
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+
+        Self {
+            pid_slots,
+            estats_slots,
+            scratch_buf: Vec::new(),
+            apps: BTreeMap::new(),
+            tick_id: 0,
+            exact_counters: false,
+            estats_forbidden: false,
+        }
+    }
+
+    /// Releases transient socket table buffers when per-app tracking is toggled off.
+    pub fn clear_when_disabled(&mut self) {
+        if !self.scratch_buf.is_empty() || self.scratch_buf.capacity() > 0 {
+            self.scratch_buf = Vec::new();
+        }
+        for slot in self.pid_slots.iter_mut() {
+            slot.active = false;
+            slot.active_conns = 0;
+        }
+        for slot in self.estats_slots.iter_mut() {
+            slot.active = false;
+        }
+        for app in self.apps.values_mut() {
+            app.active_connections = 0;
+            app.rx_bps = 0;
+            app.tx_bps = 0;
+        }
+    }
+
+    /// Polls active sockets and attributes NIC traffic across active processes.
+    pub fn poll(&mut self, nic_rx_delta: u64, nic_tx_delta: u64, elapsed_secs: f64) {
+        self.tick_id = self.tick_id.wrapping_add(1).max(1);
+        let tick = self.tick_id;
+
+        for slot in self.pid_slots.iter_mut() {
+            slot.active_conns = 0;
+            slot.estats_rx_delta = 0;
+            slot.estats_tx_delta = 0;
+            slot.io_rx_delta = 0;
+            slot.io_tx_delta = 0;
+        }
+
+        self.collect_active_sockets(tick);
+
+        let mut active_indices = [0_usize; MAX_PID_SLOTS];
+        let mut active_count = 0_usize;
+        let mut sum_estats_rx = 0_u64;
+        let mut sum_estats_tx = 0_u64;
+
+        for (i, slot) in self.pid_slots.iter_mut().enumerate() {
+            if slot.seen_tick != tick {
+                if tick.saturating_sub(slot.seen_tick) > 30 {
+                    slot.active = false;
+                }
+                continue;
+            }
+            if slot.active_conns > 0 {
+                let (io_r, io_w) = query_pid_io_counters(slot.pid);
+                if io_r > slot.prev_read_io && slot.prev_read_io > 0 {
+                    slot.io_rx_delta = io_r - slot.prev_read_io;
+                }
+                if io_w > slot.prev_write_io && slot.prev_write_io > 0 {
+                    slot.io_tx_delta = io_w - slot.prev_write_io;
+                }
+                if io_r > 0 {
+                    slot.prev_read_io = io_r;
+                }
+                if io_w > 0 {
+                    slot.prev_write_io = io_w;
+                }
+
+                sum_estats_rx = sum_estats_rx.saturating_add(slot.estats_rx_delta);
+                sum_estats_tx = sum_estats_tx.saturating_add(slot.estats_tx_delta);
+                active_indices[active_count] = i;
+                active_count += 1;
+            }
+        }
+
+        for slot in self.estats_slots.iter_mut() {
+            if slot.active && slot.seen_tick != tick {
+                slot.active = false;
+            }
+        }
+
+        for app in self.apps.values_mut() {
+            app.active_connections = 0;
+            app.rx_bps = 0;
+            app.tx_bps = 0;
+        }
+
+        if active_count == 0 {
+            return;
+        }
+
+        let rem_rx = nic_rx_delta.saturating_sub(sum_estats_rx);
+        let rem_tx = nic_tx_delta.saturating_sub(sum_estats_tx);
+
+        let mut weights = [(0_u64, 0_u64, 0_u32); MAX_PID_SLOTS];
+        for k in 0..active_count {
+            let s = &self.pid_slots[active_indices[k]];
+            weights[k] = (s.io_rx_delta, s.io_tx_delta, s.active_conns);
+        }
+
+        let mut allocated = [(0_u64, 0_u64); MAX_PID_SLOTS];
+        distribute_nic_bytes(
+            rem_rx,
+            rem_tx,
+            &weights[..active_count],
+            &mut allocated[..active_count],
+        );
+
+        let valid_elapsed = elapsed_secs.is_finite() && elapsed_secs > 0.05 && elapsed_secs <= 15.0;
+
+        for k in 0..active_count {
+            let slot = &self.pid_slots[active_indices[k]];
+            let rx_bytes = slot.estats_rx_delta.saturating_add(allocated[k].0);
+            let tx_bytes = slot.estats_tx_delta.saturating_add(allocated[k].1);
+
+            let key = slot.name.as_str();
+            if !self.apps.contains_key(key) {
+                self.apps.insert(
+                    key.to_string(),
+                    AppAccum {
+                        name: key.to_string(),
+                        ..AppAccum::default()
+                    },
+                );
+            }
+            if let Some(app) = self.apps.get_mut(key) {
+                app.active_connections = app.active_connections.saturating_add(slot.active_conns);
+                app.session_rx_bytes = app.session_rx_bytes.saturating_add(rx_bytes);
+                app.session_tx_bytes = app.session_tx_bytes.saturating_add(tx_bytes);
+                app.pending_rx_bytes = app.pending_rx_bytes.saturating_add(rx_bytes);
+                app.pending_tx_bytes = app.pending_tx_bytes.saturating_add(tx_bytes);
+
+                if valid_elapsed {
+                    app.rx_bps = app
+                        .rx_bps
+                        .saturating_add(((rx_bytes as f64) / elapsed_secs).round() as u64);
+                    app.tx_bps = app
+                        .tx_bps
+                        .saturating_add(((tx_bytes as f64) / elapsed_secs).round() as u64);
+                }
+            }
+        }
+    }
+
+    /// Consumes pending byte deltas per app for periodic JSONL persistence.
+    pub fn take_pending_deltas(&mut self) -> Vec<(String, u64, u64)> {
+        let mut out = Vec::new();
+        for app in self.apps.values_mut() {
+            if app.pending_rx_bytes > 0 || app.pending_tx_bytes > 0 {
+                out.push((
+                    app.name.clone(),
+                    app.pending_rx_bytes,
+                    app.pending_tx_bytes,
+                ));
+                app.pending_rx_bytes = 0;
+                app.pending_tx_bytes = 0;
+            }
+        }
+        out.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)));
+        out.truncate(32);
+        out
+    }
+
+    /// Returns top apps sorted by live throughput then session total.
+    pub fn top_entries(&self, limit: usize) -> Vec<AppUsageEntry> {
+        let mut list: Vec<AppUsageEntry> = self
+            .apps
+            .values()
+            .filter(|a| {
+                a.active_connections > 0 || a.session_rx_bytes > 0 || a.session_tx_bytes > 0
+            })
+            .map(|a| AppUsageEntry {
+                name: a.name.clone(),
+                active_connections: a.active_connections,
+                rx_bps: a.rx_bps,
+                tx_bps: a.tx_bps,
+                total_rx_bytes: a.session_rx_bytes,
+                total_tx_bytes: a.session_tx_bytes,
+            })
+            .collect();
+
+        list.sort_by(|a, b| {
+            (b.rx_bps + b.tx_bps)
+                .cmp(&(a.rx_bps + a.tx_bps))
+                .then((b.total_rx_bytes + b.total_tx_bytes).cmp(&(a.total_rx_bytes + a.total_tx_bytes)))
+                .then(b.active_connections.cmp(&a.active_connections))
+                .then(a.name.cmp(&b.name))
+        });
+        list.truncate(limit);
+        list
+    }
+
+    /// Populates stack-allocated rows for the Win32 taskbar hover flyout with zero allocations.
+    pub fn fill_flyout_slots(&self, out: &mut [FlyoutAppSlot; 4]) -> usize {
+        for slot in out.iter_mut() {
+            *slot = FlyoutAppSlot::default();
+        }
+        let mut cand_scores = [(0_u64, 0_u64); 4];
+        let mut n = 0_usize;
+
+        for app in self.apps.values() {
+            if app.active_connections == 0 && app.session_rx_bytes == 0 && app.session_tx_bytes == 0 {
+                continue;
+            }
+            let live_score = app.rx_bps.saturating_add(app.tx_bps);
+            let total_score = app.session_rx_bytes.saturating_add(app.session_tx_bytes);
+            if n < 4 {
+                let mut name = ArrayString::<48>::new();
+                for ch in app.name.chars() {
+                    if name.try_push(ch).is_err() {
+                        break;
+                    }
+                }
+                out[n] = FlyoutAppSlot {
+                    name,
+                    rx_bps: app.rx_bps,
+                    tx_bps: app.tx_bps,
+                    total_bytes: total_score,
+                };
+                cand_scores[n] = (live_score, total_score);
+                n += 1;
+                // Keep sorted descending via insertion step
+                let mut j = n - 1;
+                while j > 0 && cand_scores[j] > cand_scores[j - 1] {
+                    cand_scores.swap(j, j - 1);
+                    out.swap(j, j - 1);
+                    j -= 1;
+                }
+            } else if (live_score, total_score) > cand_scores[3] {
+                let mut name = ArrayString::<48>::new();
+                for ch in app.name.chars() {
+                    if name.try_push(ch).is_err() {
+                        break;
+                    }
+                }
+                out[3] = FlyoutAppSlot {
+                    name,
+                    rx_bps: app.rx_bps,
+                    tx_bps: app.tx_bps,
+                    total_bytes: total_score,
+                };
+                cand_scores[3] = (live_score, total_score);
+                let mut j = 3;
+                while j > 0 && cand_scores[j] > cand_scores[j - 1] {
+                    cand_scores.swap(j, j - 1);
+                    out.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+        }
+        n
+    }
+
+    fn find_or_insert_pid(&mut self, pid: u32, tick: u32) -> Option<usize> {
+        let mut free_idx = None;
+        let mut oldest_idx = 0_usize;
+        let mut oldest_tick = u32::MAX;
+
+        for (i, slot) in self.pid_slots.iter().enumerate() {
+            if slot.active && slot.pid == pid {
+                return Some(i);
+            }
+            if !slot.active && free_idx.is_none() {
+                free_idx = Some(i);
+            }
+            if slot.seen_tick < oldest_tick {
+                oldest_tick = slot.seen_tick;
+                oldest_idx = i;
+            }
+        }
+
+        let idx = free_idx.unwrap_or(oldest_idx);
+        let name = resolve_pid_name(pid);
+        self.pid_slots[idx] = PidSlot {
+            active: true,
+            seen_tick: tick,
+            pid,
+            name,
+            ..PidSlot::default()
+        };
+        Some(idx)
+    }
+
+    fn record_estats_sample(&mut self, conn_hash: u64, in_bytes: u64, out_bytes: u64, tick: u32) -> (u64, u64) {
+        let mut free_idx = None;
+        let mut oldest_idx = 0_usize;
+        let mut oldest_tick = u32::MAX;
+
+        for (i, slot) in self.estats_slots.iter_mut().enumerate() {
+            if slot.active && slot.conn_hash == conn_hash {
+                slot.seen_tick = tick;
+                let rx_d = in_bytes.saturating_sub(slot.prev_in);
+                let tx_d = out_bytes.saturating_sub(slot.prev_out);
+                slot.prev_in = in_bytes;
+                slot.prev_out = out_bytes;
+                return (rx_d, tx_d);
+            }
+            if !slot.active && free_idx.is_none() {
+                free_idx = Some(i);
+            }
+            if slot.seen_tick < oldest_tick {
+                oldest_tick = slot.seen_tick;
+                oldest_idx = i;
+            }
+        }
+
+        let idx = free_idx.unwrap_or(oldest_idx);
+        self.estats_slots[idx] = EstatsSlot {
+            active: true,
+            seen_tick: tick,
+            conn_hash,
+            prev_in: in_bytes,
+            prev_out: out_bytes,
+        };
+        (0, 0)
+    }
+
+    #[cfg(windows)]
+    fn collect_active_sockets(&mut self, tick: u32) {
+        use windows_sys::Win32::Foundation::NO_ERROR;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetPerTcpConnectionEStats, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_LH,
+            MIB_TCPROW_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID,
+            SetPerTcpConnectionEStats, TCP_ESTATS_DATA_ROD_v0, TCP_ESTATS_DATA_RW_v0,
+            TcpConnectionEstatsData,
+        };
+
+        const AF_INET_U32: u32 = 2;
+        const AF_INET6_U32: u32 = 23;
+        const LOOPBACK_V6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+        // 1. IPv4 TCP connections
+        if self.fill_tcp_table(AF_INET_U32) {
+            let count = table_entry_count(&self.scratch_buf);
+            let row_sz = core::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+            if 4 + count * row_sz <= self.scratch_buf.len() {
+                for i in 0..count {
+                    let row = unsafe {
+                        core::ptr::read_unaligned(
+                            self.scratch_buf
+                                .as_ptr()
+                                .add(4 + i * row_sz)
+                                .cast::<MIB_TCPROW_OWNER_PID>(),
+                        )
+                    };
+                    if !is_active_tcp_state(row.dwState) {
+                        continue;
+                    }
+                    let remote_b0 = row.dwRemoteAddr.to_ne_bytes()[0];
+                    let local_b0 = row.dwLocalAddr.to_ne_bytes()[0];
+                    if row.dwRemoteAddr == 0 || remote_b0 == 127 || local_b0 == 127 {
+                        continue;
+                    }
+                    if let Some(pid_idx) = self.find_or_insert_pid(row.dwOwningPid, tick) {
+                        self.pid_slots[pid_idx].seen_tick = tick;
+                        self.pid_slots[pid_idx].active_conns =
+                            self.pid_slots[pid_idx].active_conns.saturating_add(1);
+
+                        if row.dwState == 5 && !self.estats_forbidden {
+                            let mut row_lh: MIB_TCPROW_LH = unsafe { core::mem::zeroed() };
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    (&row as *const MIB_TCPROW_OWNER_PID).cast::<u8>(),
+                                    (&mut row_lh as *mut MIB_TCPROW_LH).cast::<u8>(),
+                                    core::mem::size_of::<MIB_TCPROW_LH>().min(20),
+                                );
+                            }
+                            let mut rod: TCP_ESTATS_DATA_ROD_v0 = unsafe { core::mem::zeroed() };
+                            let mut res = unsafe {
+                                GetPerTcpConnectionEStats(
+                                    &mut row_lh,
+                                    TcpConnectionEstatsData,
+                                    core::ptr::null_mut(),
+                                    0,
+                                    0,
+                                    core::ptr::null_mut(),
+                                    0,
+                                    0,
+                                    (&mut rod as *mut TCP_ESTATS_DATA_ROD_v0).cast(),
+                                    0,
+                                    core::mem::size_of::<TCP_ESTATS_DATA_ROD_v0>() as u32,
+                                )
+                            };
+                            if res != NO_ERROR {
+                                let mut rw: TCP_ESTATS_DATA_RW_v0 = unsafe { core::mem::zeroed() };
+                                unsafe {
+                                    *(&mut rw as *mut TCP_ESTATS_DATA_RW_v0).cast::<u8>() = 1;
+                                }
+                                let enable_res = unsafe {
+                                    SetPerTcpConnectionEStats(
+                                        &mut row_lh,
+                                        TcpConnectionEstatsData,
+                                        (&mut rw as *mut TCP_ESTATS_DATA_RW_v0).cast(),
+                                        0,
+                                        core::mem::size_of::<TCP_ESTATS_DATA_RW_v0>() as u32,
+                                        0,
+                                    )
+                                };
+                                if enable_res == 5 {
+                                    // ERROR_ACCESS_DENIED (non-elevated)
+                                    self.estats_forbidden = true;
+                                } else if enable_res == NO_ERROR {
+                                    self.exact_counters = true;
+                                    res = unsafe {
+                                        GetPerTcpConnectionEStats(
+                                            &mut row_lh,
+                                            TcpConnectionEstatsData,
+                                            core::ptr::null_mut(),
+                                            0,
+                                            0,
+                                            core::ptr::null_mut(),
+                                            0,
+                                            0,
+                                            (&mut rod as *mut TCP_ESTATS_DATA_ROD_v0).cast(),
+                                            0,
+                                            core::mem::size_of::<TCP_ESTATS_DATA_ROD_v0>() as u32,
+                                        )
+                                    };
+                                }
+                            }
+                            if res == NO_ERROR && (rod.DataBytesIn > 0 || rod.DataBytesOut > 0) {
+                                self.exact_counters = true;
+                                let h = hash_tcp4_row(&row);
+                                let (rx_d, tx_d) = self.record_estats_sample(
+                                    h,
+                                    rod.DataBytesIn,
+                                    rod.DataBytesOut,
+                                    tick,
+                                );
+                                self.pid_slots[pid_idx].estats_rx_delta =
+                                    self.pid_slots[pid_idx].estats_rx_delta.saturating_add(rx_d);
+                                self.pid_slots[pid_idx].estats_tx_delta =
+                                    self.pid_slots[pid_idx].estats_tx_delta.saturating_add(tx_d);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. IPv6 TCP connections
+        if self.fill_tcp_table(AF_INET6_U32) {
+            let count = table_entry_count(&self.scratch_buf);
+            let row_sz = core::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+            if 4 + count * row_sz <= self.scratch_buf.len() {
+                for i in 0..count {
+                    let row = unsafe {
+                        core::ptr::read_unaligned(
+                            self.scratch_buf
+                                .as_ptr()
+                                .add(4 + i * row_sz)
+                                .cast::<MIB_TCP6ROW_OWNER_PID>(),
+                        )
+                    };
+                    if !is_active_tcp_state(row.dwState) {
+                        continue;
+                    }
+                    if row.ucRemoteAddr == LOOPBACK_V6
+                        || row.ucRemoteAddr == [0; 16]
+                        || row.ucLocalAddr == LOOPBACK_V6
+                    {
+                        continue;
+                    }
+                    if let Some(pid_idx) = self.find_or_insert_pid(row.dwOwningPid, tick) {
+                        self.pid_slots[pid_idx].seen_tick = tick;
+                        self.pid_slots[pid_idx].active_conns =
+                            self.pid_slots[pid_idx].active_conns.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // 3. IPv4 UDP endpoints (tracks QUIC/HTTP3, VoIP, gaming)
+        if self.fill_udp_table(AF_INET_U32) {
+            let count = table_entry_count(&self.scratch_buf);
+            let row_sz = core::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+            if 4 + count * row_sz <= self.scratch_buf.len() {
+                for i in 0..count {
+                    let row = unsafe {
+                        core::ptr::read_unaligned(
+                            self.scratch_buf
+                                .as_ptr()
+                                .add(4 + i * row_sz)
+                                .cast::<MIB_UDPROW_OWNER_PID>(),
+                        )
+                    };
+                    if row.dwLocalAddr.to_ne_bytes()[0] == 127 {
+                        continue;
+                    }
+                    if let Some(pid_idx) = self.find_or_insert_pid(row.dwOwningPid, tick) {
+                        self.pid_slots[pid_idx].seen_tick = tick;
+                        self.pid_slots[pid_idx].active_conns =
+                            self.pid_slots[pid_idx].active_conns.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // 4. IPv6 UDP endpoints
+        if self.fill_udp_table(AF_INET6_U32) {
+            let count = table_entry_count(&self.scratch_buf);
+            let row_sz = core::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+            if 4 + count * row_sz <= self.scratch_buf.len() {
+                for i in 0..count {
+                    let row = unsafe {
+                        core::ptr::read_unaligned(
+                            self.scratch_buf
+                                .as_ptr()
+                                .add(4 + i * row_sz)
+                                .cast::<MIB_UDP6ROW_OWNER_PID>(),
+                        )
+                    };
+                    if row.ucLocalAddr == LOOPBACK_V6 {
+                        continue;
+                    }
+                    if let Some(pid_idx) = self.find_or_insert_pid(row.dwOwningPid, tick) {
+                        self.pid_slots[pid_idx].seen_tick = tick;
+                        self.pid_slots[pid_idx].active_conns =
+                            self.pid_slots[pid_idx].active_conns.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn fill_tcp_table(&mut self, af: u32) -> bool {
+        use windows_sys::Win32::Foundation::NO_ERROR;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL,
+        };
+
+        let mut size: u32 = self.scratch_buf.len() as u32;
+        if size < 4096 {
+            self.scratch_buf.resize(8192, 0);
+            size = self.scratch_buf.len() as u32;
+        }
+        let mut status = unsafe {
+            GetExtendedTcpTable(
+                self.scratch_buf.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                af,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if status == 122 && size > 0 {
+            // ERROR_INSUFFICIENT_BUFFER
+            self.scratch_buf.resize(size as usize + 512, 0);
+            size = self.scratch_buf.len() as u32;
+            status = unsafe {
+                GetExtendedTcpTable(
+                    self.scratch_buf.as_mut_ptr().cast(),
+                    &mut size,
+                    0,
+                    af,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
+            };
+        }
+        status == NO_ERROR && self.scratch_buf.len() >= 4
+    }
+
+    #[cfg(windows)]
+    fn fill_udp_table(&mut self, af: u32) -> bool {
+        use windows_sys::Win32::Foundation::NO_ERROR;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetExtendedUdpTable, UDP_TABLE_OWNER_PID,
+        };
+
+        let mut size: u32 = self.scratch_buf.len() as u32;
+        if size < 4096 {
+            self.scratch_buf.resize(8192, 0);
+            size = self.scratch_buf.len() as u32;
+        }
+        let mut status = unsafe {
+            GetExtendedUdpTable(
+                self.scratch_buf.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                af,
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        };
+        if status == 122 && size > 0 {
+            self.scratch_buf.resize(size as usize + 512, 0);
+            size = self.scratch_buf.len() as u32;
+            status = unsafe {
+                GetExtendedUdpTable(
+                    self.scratch_buf.as_mut_ptr().cast(),
+                    &mut size,
+                    0,
+                    af,
+                    UDP_TABLE_OWNER_PID,
+                    0,
+                )
+            };
+        }
+        status == NO_ERROR && self.scratch_buf.len() >= 4
+    }
+
+    #[cfg(not(windows))]
+    fn collect_active_sockets(&mut self, _tick: u32) {}
+}
+
+impl Default for AppNetworkTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+fn table_entry_count(buf: &[u8]) -> usize {
+    if buf.len() < 4 {
+        return 0;
+    }
+    u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize
+}
+
+#[cfg(windows)]
+fn is_active_tcp_state(state: u32) -> bool {
+    matches!(state, 3 | 5 | 6 | 7 | 8)
+}
+
+#[cfg(windows)]
+fn hash_tcp4_row(row: &windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for v in [
+        row.dwLocalAddr,
+        row.dwLocalPort,
+        row.dwRemoteAddr,
+        row.dwRemotePort,
+        row.dwOwningPid,
+    ] {
+        for b in v.to_ne_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+#[cfg(windows)]
+fn resolve_pid_name(pid: u32) -> ArrayString<48> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    let mut out = ArrayString::<48>::new();
+    if pid == 0 {
+        let _ = out.try_push_str("System Idle");
+        return out;
+    }
+    if pid == 4 {
+        let _ = out.try_push_str("System");
+        return out;
+    }
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if !handle.is_null() {
+        let mut wide = [0_u16; 520];
+        let mut len = wide.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, wide.as_mut_ptr(), &mut len) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok != 0 && len > 0 {
+            let slice = &wide[..len as usize];
+            let start = slice
+                .iter()
+                .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            for ch in char::decode_utf16(slice[start..].iter().copied()) {
+                let c = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+                if out.try_push(c).is_err() {
+                    break;
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
+    let _ = write!(out, "pid-{pid}");
+    out
+}
+
+#[cfg(not(windows))]
+fn resolve_pid_name(pid: u32) -> ArrayString<48> {
+    let mut out = ArrayString::<48>::new();
+    let _ = write!(out, "pid-{pid}");
+    out
+}
+
+#[cfg(windows)]
+fn query_pid_io_counters(pid: u32) -> (u64, u64) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessIoCounters, IO_COUNTERS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid <= 4 {
+        return (0, 0);
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return (0, 0);
+    }
+    let mut io: IO_COUNTERS = unsafe { core::mem::zeroed() };
+    let ok = unsafe { GetProcessIoCounters(handle, &mut io) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok != 0 {
+        (io.ReadTransferCount, io.WriteTransferCount)
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(not(windows))]
+fn query_pid_io_counters(_pid: u32) -> (u64, u64) {
+    (0, 0)
+}
+
+/// Proportionally distributes remaining NIC `(rx_delta, tx_delta)` across active PIDs.
+pub fn distribute_nic_bytes(
+    nic_rx: u64,
+    nic_tx: u64,
+    weights: &[(u64, u64, u32)],
+    out: &mut [(u64, u64)],
+) {
+    for slot in out.iter_mut() {
+        *slot = (0, 0);
+    }
+    if weights.is_empty() || out.len() < weights.len() {
+        return;
+    }
+
+    let sum_r: u128 = weights.iter().map(|w| w.0 as u128).sum();
+    let sum_w: u128 = weights.iter().map(|w| w.1 as u128).sum();
+    let sum_c: u128 = weights.iter().map(|w| w.2 as u128).sum();
+
+    if nic_rx > 0 {
+        let mut assigned = 0_u64;
+        let mut top_idx = 0_usize;
+        let mut top_val = 0_u128;
+        for (i, w) in weights.iter().enumerate() {
+            let share = if sum_r > 0 {
+                let v = ((nic_rx as u128 * w.0 as u128) / sum_r) as u64;
+                if (w.0 as u128) >= top_val {
+                    top_val = w.0 as u128;
+                    top_idx = i;
+                }
+                v
+            } else if sum_c > 0 {
+                let v = ((nic_rx as u128 * w.2 as u128) / sum_c) as u64;
+                if (w.2 as u128) >= top_val {
+                    top_val = w.2 as u128;
+                    top_idx = i;
+                }
+                v
+            } else {
+                0
+            };
+            out[i].0 = share;
+            assigned = assigned.saturating_add(share);
+        }
+        if assigned < nic_rx {
+            out[top_idx].0 = out[top_idx].0.saturating_add(nic_rx - assigned);
+        }
+    }
+
+    if nic_tx > 0 {
+        let mut assigned = 0_u64;
+        let mut top_idx = 0_usize;
+        let mut top_val = 0_u128;
+        for (i, w) in weights.iter().enumerate() {
+            let share = if sum_w > 0 {
+                let v = ((nic_tx as u128 * w.1 as u128) / sum_w) as u64;
+                if (w.1 as u128) >= top_val {
+                    top_val = w.1 as u128;
+                    top_idx = i;
+                }
+                v
+            } else if sum_c > 0 {
+                let v = ((nic_tx as u128 * w.2 as u128) / sum_c) as u64;
+                if (w.2 as u128) >= top_val {
+                    top_val = w.2 as u128;
+                    top_idx = i;
+                }
+                v
+            } else {
+                0
+            };
+            out[i].1 = share;
+            assigned = assigned.saturating_add(share);
+        }
+        if assigned < nic_tx {
+            out[top_idx].1 = out[top_idx].1.saturating_add(nic_tx - assigned);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppHistoryRecord {
+    pub epoch_hour: u64,
+    pub app: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+/// Persistent per-application hourly usage log stored in `%APPDATA%\NetFlash\app_history.jsonl`.
+#[derive(Clone, Debug, Default)]
+pub struct PersistentAppHistory {
+    records: BTreeMap<(u64, String), (u64, u64)>,
+    line_count: usize,
+}
+
+impl PersistentAppHistory {
+    pub fn load_from_path(path: &Path) -> Self {
+        let mut hist = Self::default();
+        let Ok(file) = File::open(path) else {
+            return hist;
+        };
+        let reader = BufReader::new(file);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<AppHistoryRecord>(trimmed) {
+                hist.line_count += 1;
+                hist.merge_record(&rec);
+            }
+        }
+        hist.prune_older_than_days(current_unix_secs(), 45);
+        if hist.line_count > 1800 {
+            let _ = hist.rewrite_compacted(path);
+        }
+        hist
+    }
+
+    fn merge_record(&mut self, rec: &AppHistoryRecord) {
+        let entry = self
+            .records
+            .entry((rec.epoch_hour, rec.app.clone()))
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(rec.rx_bytes);
+        entry.1 = entry.1.saturating_add(rec.tx_bytes);
+    }
+
+    pub fn record_deltas_and_append(
+        &mut self,
+        path: &Path,
+        unix_secs: u64,
+        deltas: &[(String, u64, u64)],
+    ) {
+        if deltas.is_empty() {
+            return;
+        }
+        let epoch_hour = unix_secs / 3600;
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut file = OpenOptions::new().create(true).append(true).open(path).ok();
+
+        for (app, rx, tx) in deltas {
+            if *rx == 0 && *tx == 0 {
+                continue;
+            }
+            let rec = AppHistoryRecord {
+                epoch_hour,
+                app: app.clone(),
+                rx_bytes: *rx,
+                tx_bytes: *tx,
+            };
+            self.merge_record(&rec);
+            if let Some(ref mut f) = file {
+                if let Ok(line) = serde_json::to_string(&rec) {
+                    if writeln!(f, "{line}").is_ok() {
+                        self.line_count += 1;
+                    }
+                }
+            }
+        }
+
+        self.prune_older_than_days(unix_secs, 45);
+        if self.line_count > 2200 {
+            let _ = self.rewrite_compacted(path);
+        }
+    }
+
+    pub fn rewrite_compacted(&mut self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_path = path.with_extension("jsonl.tmp");
+        {
+            let file = File::create(&tmp_path)?;
+            let mut writer = BufWriter::new(file);
+            for ((epoch_hour, app), (rx_bytes, tx_bytes)) in &self.records {
+                let rec = AppHistoryRecord {
+                    epoch_hour: *epoch_hour,
+                    app: app.clone(),
+                    rx_bytes: *rx_bytes,
+                    tx_bytes: *tx_bytes,
+                };
+                let line = serde_json::to_string(&rec)
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+                writeln!(writer, "{line}")?;
+            }
+            writer.flush()?;
+        }
+        fs::rename(&tmp_path, path)?;
+        self.line_count = self.records.len();
+        Ok(())
+    }
+
+    pub fn prune_older_than_days(&mut self, now_unix: u64, keep_days: u64) {
+        let cutoff_hour = now_unix.saturating_sub(keep_days * 86_400) / 3600;
+        self.records.retain(|(hour, _), _| *hour >= cutoff_hour);
+    }
+
+    /// Aggregates top per-app usage for the selected history range and overlays live rates.
+    pub fn aggregate_for_range(
+        &self,
+        range: HistoryRange,
+        session_apps: &[AppUsageEntry],
+        now_unix: u64,
+    ) -> Vec<AppUsageEntry> {
+        aggregate_app_history_with_offset(
+            &self.records,
+            range,
+            session_apps,
+            now_unix,
+            local_utc_offset_secs(),
+        )
+    }
+}
+
+pub fn aggregate_app_history_with_offset(
+    records: &BTreeMap<(u64, String), (u64, u64)>,
+    range: HistoryRange,
+    session_apps: &[AppUsageEntry],
+    now_unix: u64,
+    offset_secs: i64,
+) -> Vec<AppUsageEntry> {
+    if range == HistoryRange::LastHour {
+        let mut out = session_apps.to_vec();
+        out.sort_by(|a, b| {
+            (b.total_rx_bytes + b.total_tx_bytes)
+                .cmp(&(a.total_rx_bytes + a.total_tx_bytes))
+                .then((b.rx_bps + b.tx_bps).cmp(&(a.rx_bps + a.tx_bps)))
+        });
+        out.truncate(25);
+        return out;
+    }
+
+    let local_now = (now_unix as i64) + offset_secs;
+    let today_day = local_now.div_euclid(86_400);
+    let min_day = match range {
+        HistoryRange::TodayHourly => today_day,
+        HistoryRange::Last7Days => today_day - 6,
+        HistoryRange::Last30Days => today_day - 29,
+        HistoryRange::LastHour => today_day,
+    };
+
+    let mut merged: BTreeMap<String, AppUsageEntry> = BTreeMap::new();
+    for ((epoch_hour, app_name), &(rx, tx)) in records {
+        let rec_mid_utc = (*epoch_hour as i64) * 3600 + 1800;
+        let rec_day = (rec_mid_utc + offset_secs).div_euclid(86_400);
+        if rec_day >= min_day && rec_day <= today_day {
+            let entry = merged
+                .entry(app_name.clone())
+                .or_insert_with(|| AppUsageEntry {
+                    name: app_name.clone(),
+                    ..AppUsageEntry::default()
+                });
+            entry.total_rx_bytes = entry.total_rx_bytes.saturating_add(rx);
+            entry.total_tx_bytes = entry.total_tx_bytes.saturating_add(tx);
+        }
+    }
+
+    // Overlay live rates and any unflushed session traffic
+    for live in session_apps {
+        let entry = merged
+            .entry(live.name.clone())
+            .or_insert_with(|| AppUsageEntry {
+                name: live.name.clone(),
+                ..AppUsageEntry::default()
+            });
+        entry.active_connections = live.active_connections;
+        entry.rx_bps = live.rx_bps;
+        entry.tx_bps = live.tx_bps;
+        if entry.total_rx_bytes < live.total_rx_bytes {
+            entry.total_rx_bytes = live.total_rx_bytes;
+        }
+        if entry.total_tx_bytes < live.total_tx_bytes {
+            entry.total_tx_bytes = live.total_tx_bytes;
+        }
+    }
+
+    let mut out: Vec<AppUsageEntry> = merged.into_values().collect();
+    out.sort_by(|a, b| {
+        (b.total_rx_bytes + b.total_tx_bytes)
+            .cmp(&(a.total_rx_bytes + a.total_tx_bytes))
+            .then((b.rx_bps + b.tx_bps).cmp(&(a.rx_bps + a.tx_bps)))
+            .then(a.name.cmp(&b.name))
+    });
+    out.truncate(25);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proportional_distribution_conserves_total_nic_bytes() {
+        let weights = [(300_u64, 100_u64, 2_u32), (100, 300, 1)];
+        let mut out = [(0_u64, 0_u64); 2];
+        distribute_nic_bytes(1000, 800, &weights, &mut out);
+
+        assert_eq!(out[0].0 + out[1].0, 1000);
+        assert_eq!(out[0].1 + out[1].1, 800);
+        assert_eq!(out[0].0, 750);
+        assert_eq!(out[1].0, 250);
+        assert_eq!(out[0].1, 200);
+        assert_eq!(out[1].1, 600);
+
+        // Falls back to active connection weights when process I/O counters are flat
+        let flat = [(0_u64, 0_u64, 3_u32), (0, 0, 1)];
+        distribute_nic_bytes(400, 0, &flat, &mut out);
+        assert_eq!(out[0].0, 300);
+        assert_eq!(out[1].0, 100);
+    }
+
+    #[test]
+    fn persistent_app_history_saves_reloads_and_aggregates_ranges() {
+        let dir = std::env::temp_dir().join(format!("netflash_apphist_test_{}", std::process::id()));
+        let path = dir.join("app_history.jsonl");
+        let _ = fs::remove_dir_all(&dir);
+
+        let today_days = (current_unix_secs() / 86_400) as i64;
+        let base_unix = (today_days as u64) * 86_400 + 12 * 3600 + 1800;
+
+        let mut hist = PersistentAppHistory::default();
+        hist.record_deltas_and_append(
+            &path,
+            base_unix,
+            &[
+                ("chrome.exe".to_string(), 2000, 500),
+                ("discord.exe".to_string(), 1000, 200),
+            ],
+        );
+        hist.record_deltas_and_append(
+            &path,
+            base_unix - 3 * 86_400,
+            &[("steam.exe".to_string(), 5000, 400)],
+        );
+
+        let reloaded = PersistentAppHistory::load_from_path(&path);
+        let today_apps = aggregate_app_history_with_offset(
+            &reloaded.records,
+            HistoryRange::TodayHourly,
+            &[],
+            base_unix,
+            0,
+        );
+        assert_eq!(today_apps.len(), 2);
+        assert_eq!(today_apps[0].name, "chrome.exe");
+        assert_eq!(today_apps[0].total_rx_bytes, 2000);
+
+        let seven_apps = aggregate_app_history_with_offset(
+            &reloaded.records,
+            HistoryRange::Last7Days,
+            &[],
+            base_unix,
+            0,
+        );
+        assert_eq!(seven_apps.len(), 3);
+        assert_eq!(seven_apps[0].name, "steam.exe");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
