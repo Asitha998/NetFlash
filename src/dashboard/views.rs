@@ -1,4 +1,4 @@
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
 
 use crate::config::{AppConfig, RateUnit, WidgetLayout};
 use crate::dashboard::{DashboardTab, NetFlashDashboard, charts, theme};
@@ -738,6 +738,15 @@ impl NetFlashDashboard {
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = &self.config;
         let adapters = &self.live.adapters;
+        let mut adapter_chips: Vec<AnyElement> = Vec::with_capacity(adapters.len());
+        for (idx, nic) in adapters.iter().enumerate() {
+            let nic_name = nic.name.clone();
+            let is_selected = cfg
+                .selected_adapter
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&nic_name));
+            adapter_chips.push(adapter_select_chip(idx, nic_name, is_selected, cx));
+        }
 
         div()
             .id("settings-scroll")
@@ -983,14 +992,7 @@ impl NetFlashDashboard {
                                             this.apply_config_change(next, cx);
                                         },
                                     ))
-                                    .children(adapters.iter().enumerate().map(|(idx, nic)| {
-                                        let nic_name = nic.name.clone();
-                                        let is_selected = cfg
-                                            .selected_adapter
-                                            .as_deref()
-                                            .is_some_and(|s| s.eq_ignore_ascii_case(&nic_name));
-                                        adapter_select_chip(idx, nic_name, is_selected, cx)
-                                    })),
+                                    .children(adapter_chips),
                             ),
                     ),
             ))
@@ -1046,7 +1048,7 @@ fn adapter_select_chip(
     name: String,
     active: bool,
     cx: &mut Context<NetFlashDashboard>,
-) -> impl IntoElement {
+) -> AnyElement {
     let target_name = name.clone();
     div()
         .id(("adapter-select", idx))
@@ -1083,6 +1085,7 @@ fn adapter_select_chip(
             this.apply_config_change(next, cx);
         }))
         .child(name)
+        .into_any_element()
 }
 
 fn sidebar_nav_item(
