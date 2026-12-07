@@ -731,26 +731,35 @@ impl NetFlashDashboard {
             HistoryRange::Last30Days => "Last 30 Days Data Transfer",
         };
 
-        let controls_bar = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .p_1()
-                    .rounded_xl()
-                    .bg(theme::color(theme::BG_PANEL))
-                    .border_1()
-                    .border_color(theme::color(theme::BORDER))
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_1()
+        let controls_bar = if narrow {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_3()
+        } else {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+        }
+        .child(
+            div()
+                .p_1()
+                .rounded_xl()
+                .bg(theme::color(theme::BG_PANEL))
+                .border_1()
+                .border_color(theme::color(theme::BORDER))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
                     .child(range_pill(
                         "range-hour",
                         "Last Hour (1s)",
@@ -964,14 +973,60 @@ impl NetFlashDashboard {
 
         let cfg = &self.config;
         let adapters = &self.live.adapters;
-        let mut adapter_chips: Vec<AnyElement> = Vec::with_capacity(adapters.len());
+        let mut all_nic_chips: Vec<AnyElement> = Vec::with_capacity(adapters.len() + 1);
+        all_nic_chips.push(
+            segmented_option(
+                "nic-auto",
+                "Auto Physical",
+                cfg.selected_adapter.is_none(),
+                cx,
+                |this, cx| {
+                    let mut next = this.config.clone();
+                    next.selected_adapter = None;
+                    this.apply_config_change(next, cx);
+                },
+            )
+            .into_any_element(),
+        );
         for (idx, nic) in adapters.iter().enumerate() {
             let nic_name = nic.name.clone();
             let is_selected = cfg
                 .selected_adapter
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case(&nic_name));
-            adapter_chips.push(adapter_select_chip(idx, nic_name, is_selected, cx));
+            all_nic_chips.push(adapter_select_chip(idx, nic_name, is_selected, cx));
+        }
+
+        let per_row = if compact { 3 } else { 4 };
+        let mut nic_rows: Vec<AnyElement> = Vec::new();
+        let mut current_row: Vec<AnyElement> = Vec::with_capacity(per_row);
+        for chip in all_nic_chips {
+            current_row.push(chip);
+            if current_row.len() >= per_row {
+                nic_rows.push(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .children(current_row)
+                        .into_any_element(),
+                );
+                current_row = Vec::with_capacity(per_row);
+            }
+        }
+        if !current_row.is_empty() {
+            nic_rows.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .children(current_row)
+                    .into_any_element(),
+            );
         }
 
         let col = div()
@@ -1067,11 +1122,11 @@ impl NetFlashDashboard {
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
+                            .items_center()
                             .gap_1p5()
                             .child(segmented_option(
                                 "order-up-top",
-                                "\u{2191} Up Top / \u{2193} Down Bottom",
+                                "\u{2191} Upload Top",
                                 cfg.speed_order == SpeedRowOrder::UploadTop,
                                 cx,
                                 |this, cx| {
@@ -1082,7 +1137,7 @@ impl NetFlashDashboard {
                             ))
                             .child(segmented_option(
                                 "order-down-top",
-                                "\u{2193} Down Top / \u{2191} Up Bottom",
+                                "\u{2193} Download Top",
                                 cfg.speed_order == SpeedRowOrder::DownloadTop,
                                 cx,
                                 |this, cx| {
@@ -1099,7 +1154,7 @@ impl NetFlashDashboard {
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
+                            .items_center()
                             .gap_1p5()
                             .child(segmented_option(
                                 "style-mono",
@@ -1131,7 +1186,7 @@ impl NetFlashDashboard {
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
+                            .items_center()
                             .gap_1p5()
                             .child(segmented_option(
                                 "layout-two",
@@ -1163,7 +1218,7 @@ impl NetFlashDashboard {
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
+                            .items_center()
                             .gap_1p5()
                             .child(font_family_btn(
                                 "ff-segoe",
@@ -1197,7 +1252,7 @@ impl NetFlashDashboard {
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
+                            .items_center()
                             .gap_1p5()
                             .child(font_weight_btn(
                                 "fw-light",
@@ -1237,7 +1292,7 @@ impl NetFlashDashboard {
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
+                            .items_center()
                             .gap_1p5()
                             .child(font_size_btn("fs-10", 10, cfg.font_size_px, cx))
                             .child(font_size_btn("fs-11", 11, cfg.font_size_px, cx))
@@ -1252,7 +1307,7 @@ impl NetFlashDashboard {
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
+                            .items_center()
                             .gap_1p5()
                             .child(segmented_option(
                                 "unit-bytes",
@@ -1284,7 +1339,7 @@ impl NetFlashDashboard {
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
+                            .items_center()
                             .gap_1p5()
                             .child(opacity_btn("op-0", 0, cfg.background_opacity, cx))
                             .child(opacity_btn("op-35", 35, cfg.background_opacity, cx))
@@ -1320,7 +1375,7 @@ impl NetFlashDashboard {
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
+                            .items_center()
                             .gap_1p5()
                             .child(budget_btn("bud-0", 0, cfg.daily_budget_gb, cx))
                             .child(budget_btn("bud-5", 5, cfg.daily_budget_gb, cx))
@@ -1366,7 +1421,7 @@ impl NetFlashDashboard {
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
+                            .items_center()
                             .gap_1p5()
                             .child(segmented_option(
                                 "poll-500",
@@ -1423,22 +1478,11 @@ impl NetFlashDashboard {
                             )
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
-                                    .flex_row()
-                                    .flex_wrap()
+                                    .flex_col()
                                     .gap_2()
-                                    .child(segmented_option(
-                                        "nic-auto",
-                                        "Auto Physical",
-                                        cfg.selected_adapter.is_none(),
-                                        cx,
-                                        |this, cx| {
-                                            let mut next = this.config.clone();
-                                            next.selected_adapter = None;
-                                            this.apply_config_change(next, cx);
-                                        },
-                                    ))
-                                    .children(adapter_chips),
+                                    .children(nic_rows),
                             ),
                     ),
             ))
@@ -1469,11 +1513,13 @@ fn scroll_page(id: &'static str, compact: bool, content: impl IntoElement) -> im
         .id(id)
         .flex_1()
         .min_h_0()
-        .size_full()
+        .w_full()
         .overflow_y_scroll()
         .child(
             div()
                 .w_full()
+                .flex()
+                .flex_col()
                 .p(if compact { px(16.0) } else { px(24.0) })
                 .child(content),
         )
@@ -1663,12 +1709,16 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
         )
         .child(
             div()
+                .flex_shrink_0()
                 .px_3()
                 .py_1p5()
                 .rounded_lg()
                 .bg(theme::color(0x0c111b))
                 .border_1()
                 .border_color(theme::color(theme::BORDER))
+                .flex()
+                .flex_row()
+                .items_center()
                 .child(pill),
         )
 }
@@ -1754,6 +1804,7 @@ fn adapter_select_chip(
     let target_name = name.clone();
     div()
         .id(("adapter-select", idx))
+        .flex_shrink_0()
         .px_3()
         .py_1p5()
         .rounded_lg()
@@ -2317,6 +2368,7 @@ fn range_pill(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .flex_shrink_0()
         .px_3()
         .py_1p5()
         .rounded_lg()
@@ -2351,6 +2403,7 @@ fn segmented_option(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .flex_shrink_0()
         .px_3()
         .py_1p5()
         .rounded_lg()
@@ -2419,7 +2472,14 @@ fn option_row(
             .flex_col()
             .gap_2p5()
             .child(label_block)
-            .child(controls)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(controls),
+            )
     } else {
         div()
             .w_full()
@@ -2435,7 +2495,14 @@ fn option_row(
             .justify_between()
             .gap_4()
             .child(label_block.flex_1().min_w_0())
-            .child(div().flex_shrink_0().child(controls))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(controls),
+            )
     }
 }
 
@@ -2529,6 +2596,8 @@ fn responsive_card(stacked: bool, body: impl IntoElement) -> impl IntoElement {
         .border_1()
         .border_color(theme::color(theme::BORDER))
         .shadow(theme::card_shadow())
+        .flex()
+        .flex_col()
         .child(body);
 
     if stacked {
@@ -2598,6 +2667,7 @@ fn panel(
 
 fn vital_chip(dot_hex: u32, label: &'static str, value: String) -> impl IntoElement {
     div()
+        .flex_shrink_0()
         .px_2p5()
         .py_1()
         .rounded_full()
