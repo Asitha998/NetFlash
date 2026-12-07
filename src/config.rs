@@ -1,0 +1,351 @@
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Taskbar widget visual layout options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetLayout {
+    CompactTwoLine,
+    SingleLine,
+}
+
+impl Default for WidgetLayout {
+    fn default() -> Self {
+        Self::CompactTwoLine
+    }
+}
+
+/// Network throughput display unit formatting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateUnit {
+    BytesPerSec,
+    BitsPerSec,
+}
+
+impl Default for RateUnit {
+    fn default() -> Self {
+        Self::BytesPerSec
+    }
+}
+
+/// Persistent user configuration stored in `%APPDATA%\NetFlash\config.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub show_taskbar_widget: bool,
+    pub show_network: bool,
+    pub show_cpu: bool,
+    pub show_ram: bool,
+    pub layout: WidgetLayout,
+    pub rate_unit: RateUnit,
+    pub font_size_px: u8,
+    pub background_opacity: u8,
+    pub auto_hide_fullscreen: bool,
+    pub poll_interval_ms: u64,
+    pub selected_adapter: Option<String>,
+    pub launch_at_startup: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            show_taskbar_widget: true,
+            show_network: true,
+            show_cpu: false,
+            show_ram: false,
+            layout: WidgetLayout::CompactTwoLine,
+            rate_unit: RateUnit::BytesPerSec,
+            font_size_px: 12,
+            background_opacity: 78,
+            auto_hide_fullscreen: true,
+            poll_interval_ms: 1000,
+            selected_adapter: None,
+            launch_at_startup: false,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Clamps numeric fields and normalizes invalid combinations.
+    pub fn sanitized(mut self) -> Self {
+        self.font_size_px = self.font_size_px.clamp(10, 16);
+        self.background_opacity = self.background_opacity.min(100);
+        self.poll_interval_ms = match self.poll_interval_ms {
+            0..=750 => 500,
+            751..=1500 => 1000,
+            _ => 2000,
+        };
+        if let Some(ref adapter) = self.selected_adapter {
+            if adapter.trim().is_empty() {
+                self.selected_adapter = None;
+            }
+        }
+        if !self.show_network && !self.show_cpu && !self.show_ram {
+            self.show_network = true;
+        }
+        self
+    }
+
+    /// Loads configuration from `%APPDATA%\NetFlash\config.toml`, returning defaults if missing or invalid.
+    pub fn load() -> Self {
+        Self::load_from_path(&config_path())
+    }
+
+    /// Loads configuration from an explicit file path, returning defaults on error.
+    pub fn load_from_path(path: &Path) -> Self {
+        let Ok(contents) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        toml::from_str::<Self>(&contents)
+            .map(Self::sanitized)
+            .unwrap_or_default()
+    }
+
+    /// Saves configuration atomically to `%APPDATA%\NetFlash\config.toml`.
+    pub fn save(&self) -> io::Result<()> {
+        self.save_to_path(&config_path())
+    }
+
+    /// Atomically writes configuration to an explicit path using a sibling temp file.
+    pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let clean = self.clone().sanitized();
+        let serialized = toml::to_string_pretty(&clean)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+        let tmp_path = path.with_extension("toml.tmp");
+        {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+}
+
+/// Returns `%APPDATA%\NetFlash` (or executable directory fallback).
+pub fn config_dir() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        if !appdata.is_empty() {
+            return PathBuf::from(appdata).join("NetFlash");
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            return parent.join("NetFlash");
+        }
+    }
+    PathBuf::from("NetFlash")
+}
+
+/// Returns the full path to `config.toml`.
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
+/// Returns the full path to `history.jsonl`.
+pub fn history_path() -> PathBuf {
+    config_dir().join("history.jsonl")
+}
+
+/// Registers or removes NetFlash from the current user's Windows sign-in Run key.
+#[cfg(windows)]
+pub fn sync_windows_startup(enabled: bool) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+        RegDeleteValueW, RegSetValueExW,
+    };
+
+    const SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0";
+    const VALUE_NAME: &str = "NetFlash\0";
+    const ERROR_FILE_NOT_FOUND_CODE: u32 = 2;
+
+    let subkey_w: Vec<u16> = SUBKEY.encode_utf16().collect();
+    let val_name_w: Vec<u16> = VALUE_NAME.encode_utf16().collect();
+    let mut hkey: HKEY = core::ptr::null_mut();
+
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            core::ptr::null_mut(),
+            0,
+            KEY_WRITE,
+            core::ptr::null(),
+            &mut hkey,
+            core::ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+
+    let result = if enabled {
+        let exe_path = std::env::current_exe()?;
+        let command = format!("\"{}\"", exe_path.display());
+        let mut wide: Vec<u16> = command.encode_utf16().collect();
+        wide.push(0);
+        let byte_len = (wide.len() * core::mem::size_of::<u16>()) as u32;
+        let set_status = unsafe {
+            RegSetValueExW(
+                hkey,
+                val_name_w.as_ptr(),
+                0,
+                REG_SZ,
+                wide.as_ptr().cast(),
+                byte_len,
+            )
+        };
+        if set_status == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(set_status as i32))
+        }
+    } else {
+        let del_status = unsafe { RegDeleteValueW(hkey, val_name_w.as_ptr()) };
+        if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND_CODE {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(del_status as i32))
+        }
+    };
+
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    result
+}
+
+#[cfg(not(windows))]
+pub fn sync_windows_startup(_enabled: bool) -> io::Result<()> {
+    Ok(())
+}
+
+/// Checks whether the `NetFlash` Run registry entry is currently present for this user.
+#[allow(dead_code)]
+#[cfg(windows)]
+pub fn is_windows_startup_enabled() -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    let subkey_w: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+        .encode_utf16()
+        .collect();
+    let val_name_w: Vec<u16> = "NetFlash\0".encode_utf16().collect();
+    let mut hkey: HKEY = core::ptr::null_mut();
+
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open_status != ERROR_SUCCESS {
+        return false;
+    }
+
+    let mut value_type: u32 = 0;
+    let mut data_size: u32 = 0;
+    let query_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_name_w.as_ptr(),
+            core::ptr::null(),
+            &mut value_type,
+            core::ptr::null_mut(),
+            &mut data_size,
+        )
+    };
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    query_status == ERROR_SUCCESS && data_size > 0
+}
+
+#[allow(dead_code)]
+#[cfg(not(windows))]
+pub fn is_windows_startup_enabled() -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_matches_spec() {
+        let cfg = AppConfig::default();
+        assert!(cfg.show_taskbar_widget);
+        assert!(cfg.show_network);
+        assert!(!cfg.show_cpu);
+        assert!(!cfg.show_ram);
+        assert_eq!(cfg.layout, WidgetLayout::CompactTwoLine);
+        assert_eq!(cfg.rate_unit, RateUnit::BytesPerSec);
+        assert_eq!(cfg.poll_interval_ms, 1000);
+        assert!(cfg.auto_hide_fullscreen);
+        assert_eq!(cfg.selected_adapter, None);
+        assert!(!cfg.launch_at_startup);
+    }
+
+    #[test]
+    fn sanitized_clamps_bounds_and_normalizes_interval() {
+        let cfg = AppConfig {
+            show_network: false,
+            show_cpu: false,
+            show_ram: false,
+            font_size_px: 30,
+            background_opacity: 200,
+            poll_interval_ms: 250,
+            selected_adapter: Some("   ".to_string()),
+            ..AppConfig::default()
+        }
+        .sanitized();
+
+        assert!(cfg.show_network);
+        assert_eq!(cfg.font_size_px, 16);
+        assert_eq!(cfg.background_opacity, 100);
+        assert_eq!(cfg.poll_interval_ms, 500);
+        assert_eq!(cfg.selected_adapter, None);
+    }
+
+    #[test]
+    fn config_round_trip_atomic_save_and_load() {
+        let dir = std::env::temp_dir().join(format!("netflash_cfg_test_{}", std::process::id()));
+        let path = dir.join("config.toml");
+
+        let original = AppConfig {
+            show_taskbar_widget: false,
+            show_network: true,
+            show_cpu: true,
+            show_ram: true,
+            layout: WidgetLayout::SingleLine,
+            rate_unit: RateUnit::BitsPerSec,
+            font_size_px: 14,
+            background_opacity: 60,
+            auto_hide_fullscreen: false,
+            poll_interval_ms: 500,
+            selected_adapter: Some("Ethernet".to_string()),
+            launch_at_startup: true,
+        };
+
+        original.save_to_path(&path).expect("save config");
+        let loaded = AppConfig::load_from_path(&path);
+        assert_eq!(loaded, original);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

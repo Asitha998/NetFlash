@@ -1,0 +1,395 @@
+mod charts;
+mod theme;
+mod views;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{
+    App, Application, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, SharedString,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+};
+
+use crate::config::{self, AppConfig};
+use crate::ipc::{
+    self, HistoryPayload, HistoryRange, IpcRequest, IpcResponse, LiveSnapshot,
+};
+use crate::telemetry::{PersistentHistory, RING_CAPACITY, TelemetryCollector, aggregate_last_hour_buckets, current_unix_secs};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DashboardTab {
+    Overview,
+    History,
+    Settings,
+}
+
+/// Root GPUI dashboard entity connected to the NetFlash background daemon via Named Pipe.
+pub struct NetFlashDashboard {
+    pub(super) active_tab: DashboardTab,
+    pub(super) history_range: HistoryRange,
+    pub(super) live: LiveSnapshot,
+    pub(super) history: Option<HistoryPayload>,
+    pub(super) config: AppConfig,
+    pub(super) connected_to_daemon: bool,
+    pub(super) status_message: Option<(SharedString, bool)>,
+    pub(super) focus_handle: FocusHandle,
+    fallback_collector: Arc<Mutex<TelemetryCollector>>,
+    tick_count: u64,
+}
+
+impl Focusable for NetFlashDashboard {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl NetFlashDashboard {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let mut fallback = TelemetryCollector::new();
+        let initial_cfg = AppConfig::load();
+
+        let (live, connected) = match ipc::send_request(&IpcRequest::GetLiveSnapshot) {
+            Ok(IpcResponse::Live(snapshot)) => (snapshot, true),
+            _ => {
+                let sample = fallback.poll(initial_cfg.selected_adapter.as_deref());
+                let snap = LiveSnapshot {
+                    sample,
+                    stats: fallback.ring.session_stats(),
+                    adapters: fallback.adapter_snapshots(),
+                    config: initial_cfg.clone(),
+                    uptime_secs: fallback.uptime_secs(),
+                    recent_samples: fallback.ring.copy_recent(120),
+                };
+                (snap, false)
+            }
+        };
+
+        let config = live.config.clone();
+        let initial_history = match ipc::send_request(&IpcRequest::GetHistory {
+            range: HistoryRange::LastHour,
+        }) {
+            Ok(IpcResponse::History(payload)) => Some(payload),
+            _ => Some(build_standalone_history(
+                &fallback,
+                HistoryRange::LastHour,
+            )),
+        };
+
+        let fallback_collector = Arc::new(Mutex::new(fallback));
+        let mut view = Self {
+            active_tab: DashboardTab::Overview,
+            history_range: HistoryRange::LastHour,
+            live,
+            history: initial_history,
+            config,
+            connected_to_daemon: connected,
+            status_message: None,
+            focus_handle: cx.focus_handle(),
+            fallback_collector,
+            tick_count: 0,
+        };
+        view.start_live_loop(cx);
+        view
+    }
+
+    fn start_live_loop(&mut self, cx: &mut Context<Self>) {
+        let fallback_bg = Arc::clone(&self.fallback_collector);
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok((delay_ms, tab, range, cfg_adapter)) = this.update(cx, |view, _| {
+                    (
+                        view.config.poll_interval_ms.clamp(500, 2000),
+                        view.active_tab,
+                        view.history_range,
+                        view.config.selected_adapter.clone(),
+                    )
+                }) else {
+                    break;
+                };
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
+
+                let fallback_ref = Arc::clone(&fallback_bg);
+                let live_result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        match ipc::send_request(&IpcRequest::GetLiveSnapshot) {
+                            Ok(IpcResponse::Live(snap)) => (snap, true),
+                            _ => {
+                                let mut guard =
+                                    fallback_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                let sample = guard.poll(cfg_adapter.as_deref());
+                                let cfg = AppConfig::load();
+                                let snap = LiveSnapshot {
+                                    sample,
+                                    stats: guard.ring.session_stats(),
+                                    adapters: guard.adapter_snapshots(),
+                                    config: cfg,
+                                    uptime_secs: guard.uptime_secs(),
+                                    recent_samples: guard.ring.copy_recent(120),
+                                };
+                                (snap, false)
+                            }
+                        }
+                    })
+                    .await;
+
+                let should_refresh_history = this
+                    .update(cx, |view, cx| {
+                        let (snap, is_connected) = live_result;
+                        view.connected_to_daemon = is_connected;
+                        view.config = snap.config.clone();
+                        view.live = snap;
+                        view.tick_count = view.tick_count.wrapping_add(1);
+                        let do_hist = tab == DashboardTab::History && view.tick_count % 3 == 0;
+                        cx.notify();
+                        do_hist
+                    })
+                    .unwrap_or(false);
+
+                if should_refresh_history {
+                    let fallback_hist = Arc::clone(&fallback_bg);
+                    let hist_payload = cx
+                        .background_executor()
+                        .spawn(async move {
+                            match ipc::send_request(&IpcRequest::GetHistory { range }) {
+                                Ok(IpcResponse::History(payload)) => payload,
+                                _ => {
+                                    let guard =
+                                        fallback_hist.lock().unwrap_or_else(|e| e.into_inner());
+                                    build_standalone_history(&guard, range)
+                                }
+                            }
+                        })
+                        .await;
+
+                    let _ = this.update(cx, |view, cx| {
+                        view.history = Some(hist_payload);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn switch_tab(&mut self, tab: DashboardTab, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        if tab == DashboardTab::History {
+            self.fetch_history_async(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_history_range(&mut self, range: HistoryRange, cx: &mut Context<Self>) {
+        self.history_range = range;
+        self.fetch_history_async(cx);
+        cx.notify();
+    }
+
+    pub(super) fn fetch_history_async(&mut self, cx: &mut Context<Self>) {
+        let range = self.history_range;
+        let fallback_bg = Arc::clone(&self.fallback_collector);
+        cx.spawn(async move |this, cx| {
+            let payload = cx
+                .background_executor()
+                .spawn(async move {
+                    match ipc::send_request(&IpcRequest::GetHistory { range }) {
+                        Ok(IpcResponse::History(hist)) => (hist, true),
+                        _ => {
+                            let guard = fallback_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            (build_standalone_history(&guard, range), false)
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.history = Some(payload.0);
+                view.connected_to_daemon = payload.1;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn apply_config_change(&mut self, new_cfg: AppConfig, cx: &mut Context<Self>) {
+        let clean = new_cfg.sanitized();
+        let prev_startup = self.config.launch_at_startup;
+        self.config = clean.clone();
+        self.live.config = clean.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    match ipc::send_request(&IpcRequest::UpdateConfig(clean.clone())) {
+                        Ok(IpcResponse::Ok) => Ok(true),
+                        Ok(IpcResponse::Error(msg)) => Err(msg),
+                        Ok(_) => Ok(true),
+                        Err(_) => {
+                            if clean.launch_at_startup != prev_startup {
+                                config::sync_windows_startup(clean.launch_at_startup)
+                                    .map_err(|e| format!("Startup setting failed: {e}"))?;
+                            }
+                            clean
+                                .save()
+                                .map_err(|e| format!("Failed to save config: {e}"))?;
+                            Ok(false)
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match outcome {
+                    Ok(daemon_ok) => {
+                        view.connected_to_daemon = daemon_ok;
+                        view.status_message = None;
+                    }
+                    Err(err_msg) => {
+                        view.status_message = Some((err_msg.into(), false));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &event.keystroke.modifiers;
+        if mods.control || mods.alt || mods.platform {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "1" => self.switch_tab(DashboardTab::Overview, cx),
+            "2" => self.switch_tab(DashboardTab::History, cx),
+            "3" => self.switch_tab(DashboardTab::Settings, cx),
+            "escape" => {
+                if self.status_message.is_some() {
+                    self.status_message = None;
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build_standalone_history(collector: &TelemetryCollector, range: HistoryRange) -> HistoryPayload {
+    let now_unix = current_unix_secs();
+    let persistent = PersistentHistory::load_from_path(&config::history_path());
+    let (buckets, session_samples) = match range {
+        HistoryRange::LastHour => {
+            let samples = collector.ring.copy_recent(RING_CAPACITY);
+            let b = aggregate_last_hour_buckets(&samples);
+            (b, samples)
+        }
+        HistoryRange::TodayHourly => (
+            persistent.aggregate_today_hourly(now_unix),
+            collector.ring.copy_recent(300),
+        ),
+        HistoryRange::Last7Days => (
+            persistent.aggregate_last_n_days(now_unix, 7),
+            collector.ring.copy_recent(300),
+        ),
+        HistoryRange::Last30Days => (
+            persistent.aggregate_last_n_days(now_unix, 30),
+            collector.ring.copy_recent(300),
+        ),
+    };
+
+    let mut total_rx_bytes: u64 = 0;
+    let mut total_tx_bytes: u64 = 0;
+    let mut peak_rx_bps: u64 = 0;
+    let mut peak_tx_bps: u64 = 0;
+    for b in &buckets {
+        total_rx_bytes = total_rx_bytes.saturating_add(b.rx_bytes);
+        total_tx_bytes = total_tx_bytes.saturating_add(b.tx_bytes);
+        peak_rx_bps = peak_rx_bps.max(b.peak_rx_bps);
+        peak_tx_bps = peak_tx_bps.max(b.peak_tx_bps);
+    }
+
+    HistoryPayload {
+        range,
+        buckets,
+        session_samples,
+        total_rx_bytes,
+        total_tx_bytes,
+        peak_rx_bps,
+        peak_tx_bps,
+    }
+}
+
+impl Render for NetFlashDashboard {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match self.active_tab {
+            DashboardTab::Overview => self.render_overview().into_any_element(),
+            DashboardTab::History => self.render_history(cx).into_any_element(),
+            DashboardTab::Settings => self.render_settings(cx).into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .size_full()
+            .bg(theme::color(theme::BG_BASE))
+            .text_color(theme::color(theme::TEXT_PRIMARY))
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(self.render_sidebar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.render_top_bar())
+                    .children(self.render_status_banner(cx))
+                    .child(body),
+            )
+    }
+}
+
+/// Launches the on-demand GPUI dashboard window and exits the child process completely on close.
+pub fn run_dashboard() {
+    Application::new().run(|cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("NetFlash Dashboard".into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(940.0), px(640.0))),
+                ..Default::default()
+            },
+            |window, cx| {
+                let view = cx.new(NetFlashDashboard::new);
+                window.focus(&view.focus_handle(cx));
+                view
+            },
+        )
+        .expect("failed to open NetFlash Dashboard window");
+
+        cx.on_window_closed(|cx| {
+            cx.quit();
+        })
+        .detach();
+
+        cx.activate(true);
+    });
+}

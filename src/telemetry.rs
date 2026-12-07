@@ -1,0 +1,1207 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use arrayvec::ArrayString;
+use serde::{Deserialize, Serialize};
+
+use crate::config::RateUnit;
+
+pub const RING_CAPACITY: usize = 3600;
+pub const MAX_ADAPTERS: usize = 64;
+
+/// Single 1 Hz telemetry sample stored inside the fixed-size ring buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TelemetrySample {
+    pub timestamp_unix: u64,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub cpu_pct: f32,
+    pub mem_pct: f32,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+}
+
+/// Summary statistics over the active ring buffer session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionStats {
+    pub peak_rx_bps: u64,
+    pub avg_rx_bps: u64,
+    pub peak_tx_bps: u64,
+    pub avg_tx_bps: u64,
+    pub peak_cpu_pct: f32,
+    pub peak_mem_pct: f32,
+}
+
+/// Read-only snapshot of an individual network interface sent to the dashboard.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterSnapshot {
+    pub name: String,
+    pub description: String,
+    pub is_physical: bool,
+    pub is_up: bool,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub session_rx_bytes: u64,
+    pub session_tx_bytes: u64,
+}
+
+/// Aggregated traffic bucket for Today (hourly) or 7/30-day charts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryBucket {
+    pub label: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub peak_rx_bps: u64,
+    pub peak_tx_bps: u64,
+}
+
+/// Fixed-capacity circular buffer storing up to 1 hour (3600 samples) with zero runtime allocations.
+pub struct SampleRingBuffer {
+    samples: Box<[TelemetrySample; RING_CAPACITY]>,
+    write_idx: usize,
+    len: usize,
+}
+
+impl SampleRingBuffer {
+    /// Allocates the fixed `[TelemetrySample; 3600]` backing array once at startup.
+    pub fn new() -> Self {
+        let mut backing = Vec::with_capacity(RING_CAPACITY);
+        backing.resize(RING_CAPACITY, TelemetrySample::default());
+        let samples: Box<[TelemetrySample; RING_CAPACITY]> = backing
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("ring capacity mismatch"));
+        Self {
+            samples,
+            write_idx: 0,
+            len: 0,
+        }
+    }
+
+    /// Pushes one sample into the circular buffer without allocating.
+    pub fn push(&mut self, sample: TelemetrySample) {
+        self.samples[self.write_idx] = sample;
+        self.write_idx = (self.write_idx + 1) % RING_CAPACITY;
+        if self.len < RING_CAPACITY {
+            self.len += 1;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[allow(dead_code)]
+    pub fn latest(&self) -> Option<TelemetrySample> {
+        if self.len == 0 {
+            return None;
+        }
+        let idx = if self.write_idx == 0 {
+            RING_CAPACITY - 1
+        } else {
+            self.write_idx - 1
+        };
+        Some(self.samples[idx])
+    }
+
+    /// Copies up to `max_count` most recent samples in chronological order.
+    pub fn copy_recent(&self, max_count: usize) -> Vec<TelemetrySample> {
+        let take_len = self.len.min(max_count);
+        let mut out = Vec::with_capacity(take_len);
+        if take_len == 0 {
+            return out;
+        }
+        let start = if self.len < RING_CAPACITY {
+            self.len - take_len
+        } else {
+            (self.write_idx + RING_CAPACITY - take_len) % RING_CAPACITY
+        };
+        for offset in 0..take_len {
+            let idx = (start + offset) % RING_CAPACITY;
+            out.push(self.samples[idx]);
+        }
+        out
+    }
+
+    /// Computes peak and average statistics across all buffered samples without allocating.
+    pub fn session_stats(&self) -> SessionStats {
+        if self.len == 0 {
+            return SessionStats::default();
+        }
+        let mut sum_rx: u128 = 0;
+        let mut sum_tx: u128 = 0;
+        let mut peak_rx: u64 = 0;
+        let mut peak_tx: u64 = 0;
+        let mut peak_cpu: f32 = 0.0;
+        let mut peak_mem: f32 = 0.0;
+
+        let start = if self.len < RING_CAPACITY {
+            0
+        } else {
+            self.write_idx
+        };
+        for offset in 0..self.len {
+            let sample = &self.samples[(start + offset) % RING_CAPACITY];
+            sum_rx += sample.rx_bps as u128;
+            sum_tx += sample.tx_bps as u128;
+            peak_rx = peak_rx.max(sample.rx_bps);
+            peak_tx = peak_tx.max(sample.tx_bps);
+            peak_cpu = peak_cpu.max(sample.cpu_pct);
+            peak_mem = peak_mem.max(sample.mem_pct);
+        }
+
+        let count = self.len as u128;
+        SessionStats {
+            peak_rx_bps: peak_rx,
+            avg_rx_bps: (sum_rx / count) as u64,
+            peak_tx_bps: peak_tx,
+            avg_tx_bps: (sum_tx / count) as u64,
+            peak_cpu_pct: peak_cpu,
+            peak_mem_pct: peak_mem,
+        }
+    }
+}
+
+impl Default for SampleRingBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Pre-allocated fixed-size slot tracking a network interface across polling ticks.
+#[derive(Clone, Copy)]
+struct AdapterSlot {
+    active: bool,
+    seen_this_tick: bool,
+    luid: u64,
+    alias: ArrayString<64>,
+    description: ArrayString<64>,
+    is_physical: bool,
+    is_up: bool,
+    prev_in: u64,
+    prev_out: u64,
+    rx_bps: u64,
+    tx_bps: u64,
+    session_rx_bytes: u64,
+    session_tx_bytes: u64,
+}
+
+impl Default for AdapterSlot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            seen_this_tick: false,
+            luid: 0,
+            alias: ArrayString::new(),
+            description: ArrayString::new(),
+            is_physical: false,
+            is_up: false,
+            prev_in: 0,
+            prev_out: 0,
+            rx_bps: 0,
+            tx_bps: 0,
+            session_rx_bytes: 0,
+            session_tx_bytes: 0,
+        }
+    }
+}
+
+/// Zero-allocation steady-state system & network telemetry collector.
+pub struct TelemetryCollector {
+    adapters: Box<[AdapterSlot; MAX_ADAPTERS]>,
+    prev_cpu_times: Option<(u64, u64, u64)>,
+    last_sample_instant: Option<Instant>,
+    started_at: Instant,
+    pub ring: SampleRingBuffer,
+    pending_rx_bytes: u64,
+    pending_tx_bytes: u64,
+    pending_max_rx_bps: u64,
+    pending_max_tx_bps: u64,
+    last_history_flush: Instant,
+}
+
+impl TelemetryCollector {
+    /// Initializes pre-allocated adapter slots and the 3600-sample ring buffer.
+    pub fn new() -> Self {
+        let mut slots = Vec::with_capacity(MAX_ADAPTERS);
+        slots.resize(MAX_ADAPTERS, AdapterSlot::default());
+        let adapters: Box<[AdapterSlot; MAX_ADAPTERS]> = slots
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("adapter capacity mismatch"));
+        let now = Instant::now();
+        Self {
+            adapters,
+            prev_cpu_times: None,
+            last_sample_instant: None,
+            started_at: now,
+            ring: SampleRingBuffer::new(),
+            pending_rx_bytes: 0,
+            pending_tx_bytes: 0,
+            pending_max_rx_bps: 0,
+            pending_max_tx_bps: 0,
+            last_history_flush: now,
+        }
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    /// Executes one polling tick with zero heap allocations in steady state.
+    pub fn poll(&mut self, selected_adapter: Option<&str>) -> TelemetrySample {
+        let now = Instant::now();
+        let elapsed_secs = self
+            .last_sample_instant
+            .map(|prev| now.duration_since(prev).as_secs_f64())
+            .unwrap_or(0.0);
+        self.last_sample_instant = Some(now);
+
+        let (rx_bps, tx_bps, rx_delta, tx_delta) =
+            self.poll_network(elapsed_secs, selected_adapter);
+        let cpu_pct = self.poll_cpu();
+        let (mem_pct, mem_used_bytes, mem_total_bytes) = poll_memory();
+
+        let sample = TelemetrySample {
+            timestamp_unix: current_unix_secs(),
+            rx_bps,
+            tx_bps,
+            cpu_pct,
+            mem_pct,
+            mem_used_bytes,
+            mem_total_bytes,
+        };
+        self.ring.push(sample);
+
+        self.pending_rx_bytes = self.pending_rx_bytes.saturating_add(rx_delta);
+        self.pending_tx_bytes = self.pending_tx_bytes.saturating_add(tx_delta);
+        self.pending_max_rx_bps = self.pending_max_rx_bps.max(rx_bps);
+        self.pending_max_tx_bps = self.pending_max_tx_bps.max(tx_bps);
+
+        sample
+    }
+
+    /// Consumes accumulated deltas since the last persistent history flush.
+    pub fn take_pending_history_delta(&mut self) -> (u64, u64, u64, u64) {
+        let delta = (
+            self.pending_rx_bytes,
+            self.pending_tx_bytes,
+            self.pending_max_rx_bps,
+            self.pending_max_tx_bps,
+        );
+        self.pending_rx_bytes = 0;
+        self.pending_tx_bytes = 0;
+        self.pending_max_rx_bps = 0;
+        self.pending_max_tx_bps = 0;
+        self.last_history_flush = Instant::now();
+        delta
+    }
+
+    pub fn should_flush_history(&self, interval_secs: u64) -> bool {
+        self.last_history_flush.elapsed().as_secs() >= interval_secs
+    }
+
+    /// Exports active adapters for dashboard display (called only on IPC snapshot requests).
+    pub fn adapter_snapshots(&self) -> Vec<AdapterSnapshot> {
+        let mut list = Vec::new();
+        for slot in self.adapters.iter() {
+            if !slot.active {
+                continue;
+            }
+            list.push(AdapterSnapshot {
+                name: slot.alias.as_str().to_string(),
+                description: slot.description.as_str().to_string(),
+                is_physical: slot.is_physical,
+                is_up: slot.is_up,
+                rx_bps: slot.rx_bps,
+                tx_bps: slot.tx_bps,
+                session_rx_bytes: slot.session_rx_bytes,
+                session_tx_bytes: slot.session_tx_bytes,
+            });
+        }
+        list.sort_by(|a, b| {
+            b.is_up
+                .cmp(&a.is_up)
+                .then(b.is_physical.cmp(&a.is_physical))
+                .then((b.rx_bps + b.tx_bps).cmp(&(a.rx_bps + a.tx_bps)))
+                .then(a.name.cmp(&b.name))
+        });
+        list
+    }
+
+    #[cfg(windows)]
+    fn poll_network(
+        &mut self,
+        elapsed_secs: f64,
+        selected_adapter: Option<&str>,
+    ) -> (u64, u64, u64, u64) {
+        use windows_sys::Win32::Foundation::NO_ERROR;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2,
+            MIB_IF_TABLE2,
+        };
+        use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+        for slot in self.adapters.iter_mut() {
+            slot.seen_this_tick = false;
+        }
+
+        let mut table_ptr: *mut MIB_IF_TABLE2 = core::ptr::null_mut();
+        let status = unsafe { GetIfTable2(&mut table_ptr) };
+        if status != NO_ERROR || table_ptr.is_null() {
+            return (0, 0, 0, 0);
+        }
+
+        let mut selected_rx_bps: u64 = 0;
+        let mut selected_tx_bps: u64 = 0;
+        let mut selected_rx_delta: u64 = 0;
+        let mut selected_tx_delta: u64 = 0;
+
+        let mut physical_rx_bps: u64 = 0;
+        let mut physical_tx_bps: u64 = 0;
+        let mut physical_rx_delta: u64 = 0;
+        let mut physical_tx_delta: u64 = 0;
+        let mut saw_up_physical = false;
+
+        let mut fallback_rx_bps: u64 = 0;
+        let mut fallback_tx_bps: u64 = 0;
+        let mut fallback_rx_delta: u64 = 0;
+        let mut fallback_tx_delta: u64 = 0;
+
+        unsafe {
+            let num_entries = (*table_ptr).NumEntries as usize;
+            let rows_ptr: *const MIB_IF_ROW2 = (*table_ptr).Table.as_ptr();
+            let rows = core::slice::from_raw_parts(rows_ptr, num_entries);
+
+            for row in rows {
+                if row.Type == IF_TYPE_SOFTWARE_LOOPBACK {
+                    continue;
+                }
+
+                let luid =
+                    core::ptr::read_unaligned(&row.InterfaceLuid as *const _ as *const u64);
+                let flags: u8 = *(&row.InterfaceAndOperStatusFlags as *const _ as *const u8);
+                let hardware_if = (flags & 0x01) != 0;
+                let filter_if = (flags & 0x02) != 0;
+                let is_tunnel = row.Type == IF_TYPE_TUNNEL;
+                let is_up = row.OperStatus == IfOperStatusUp;
+
+                let mut alias_buf = ArrayString::<64>::new();
+                decode_utf16_into(&row.Alias, &mut alias_buf);
+                let mut desc_buf = ArrayString::<64>::new();
+                decode_utf16_into(&row.Description, &mut desc_buf);
+
+                if alias_buf.is_empty() && desc_buf.is_empty() {
+                    continue;
+                }
+
+                let is_physical = hardware_if
+                    && !filter_if
+                    && !is_tunnel
+                    && !is_virtual_description(desc_buf.as_str())
+                    && !is_virtual_description(alias_buf.as_str());
+
+                let slot_idx = self.find_or_insert_slot(luid);
+                let Some(idx) = slot_idx else {
+                    continue;
+                };
+                let slot = &mut self.adapters[idx];
+                let was_active = slot.active;
+                slot.active = true;
+                slot.seen_this_tick = true;
+                slot.luid = luid;
+                slot.alias = alias_buf;
+                slot.description = desc_buf;
+                slot.is_physical = is_physical;
+                slot.is_up = is_up;
+
+                let (rx_delta, tx_delta, rx_rate, tx_rate) = if was_active && elapsed_secs > 0.0 {
+                    let rd = compute_counter_delta(slot.prev_in, row.InOctets);
+                    let td = compute_counter_delta(slot.prev_out, row.OutOctets);
+                    let rr = compute_rate_bps(rd, elapsed_secs);
+                    let tr = compute_rate_bps(td, elapsed_secs);
+                    (rd, td, rr, tr)
+                } else {
+                    (0, 0, 0, 0)
+                };
+
+                slot.prev_in = row.InOctets;
+                slot.prev_out = row.OutOctets;
+                slot.rx_bps = if is_up { rx_rate } else { 0 };
+                slot.tx_bps = if is_up { tx_rate } else { 0 };
+                if is_up {
+                    slot.session_rx_bytes = slot.session_rx_bytes.saturating_add(rx_delta);
+                    slot.session_tx_bytes = slot.session_tx_bytes.saturating_add(tx_delta);
+                }
+
+                if !is_up {
+                    continue;
+                }
+
+                if let Some(target_name) = selected_adapter {
+                    if slot.alias.as_str().eq_ignore_ascii_case(target_name)
+                        || slot.description.as_str().eq_ignore_ascii_case(target_name)
+                    {
+                        selected_rx_bps = selected_rx_bps.saturating_add(rx_rate);
+                        selected_tx_bps = selected_tx_bps.saturating_add(tx_rate);
+                        selected_rx_delta = selected_rx_delta.saturating_add(rx_delta);
+                        selected_tx_delta = selected_tx_delta.saturating_add(tx_delta);
+                    }
+                } else if is_physical {
+                    saw_up_physical = true;
+                    physical_rx_bps = physical_rx_bps.saturating_add(rx_rate);
+                    physical_tx_bps = physical_tx_bps.saturating_add(tx_rate);
+                    physical_rx_delta = physical_rx_delta.saturating_add(rx_delta);
+                    physical_tx_delta = physical_tx_delta.saturating_add(tx_delta);
+                } else if !is_tunnel && !filter_if {
+                    fallback_rx_bps = fallback_rx_bps.saturating_add(rx_rate);
+                    fallback_tx_bps = fallback_tx_bps.saturating_add(tx_rate);
+                    fallback_rx_delta = fallback_rx_delta.saturating_add(rx_delta);
+                    fallback_tx_delta = fallback_tx_delta.saturating_add(tx_delta);
+                }
+            }
+
+            FreeMibTable(table_ptr.cast());
+        }
+
+        for slot in self.adapters.iter_mut() {
+            if !slot.seen_this_tick {
+                slot.active = false;
+                slot.rx_bps = 0;
+                slot.tx_bps = 0;
+            }
+        }
+
+        if selected_adapter.is_some() {
+            (
+                selected_rx_bps,
+                selected_tx_bps,
+                selected_rx_delta,
+                selected_tx_delta,
+            )
+        } else if saw_up_physical {
+            (
+                physical_rx_bps,
+                physical_tx_bps,
+                physical_rx_delta,
+                physical_tx_delta,
+            )
+        } else {
+            (
+                fallback_rx_bps,
+                fallback_tx_bps,
+                fallback_rx_delta,
+                fallback_tx_delta,
+            )
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn poll_network(
+        &mut self,
+        _elapsed_secs: f64,
+        _selected_adapter: Option<&str>,
+    ) -> (u64, u64, u64, u64) {
+        (0, 0, 0, 0)
+    }
+
+    fn find_or_insert_slot(&mut self, luid: u64) -> Option<usize> {
+        let mut free_idx = None;
+        for (i, slot) in self.adapters.iter().enumerate() {
+            if slot.active && slot.luid == luid {
+                return Some(i);
+            }
+            if !slot.active && free_idx.is_none() {
+                free_idx = Some(i);
+            }
+        }
+        if let Some(idx) = free_idx {
+            self.adapters[idx] = AdapterSlot::default();
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(windows)]
+    fn poll_cpu(&mut self) -> f32 {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetSystemTimes;
+
+        let mut idle: FILETIME = unsafe { core::mem::zeroed() };
+        let mut kernel: FILETIME = unsafe { core::mem::zeroed() };
+        let mut user: FILETIME = unsafe { core::mem::zeroed() };
+
+        let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+        if ok == 0 {
+            return 0.0;
+        }
+
+        let cur_idle = filetime_to_u64(idle);
+        let cur_kernel = filetime_to_u64(kernel);
+        let cur_user = filetime_to_u64(user);
+
+        let pct = match self.prev_cpu_times {
+            Some((prev_idle, prev_kernel, prev_user)) => compute_cpu_percent(
+                prev_idle,
+                prev_kernel,
+                prev_user,
+                cur_idle,
+                cur_kernel,
+                cur_user,
+            ),
+            None => 0.0,
+        };
+        self.prev_cpu_times = Some((cur_idle, cur_kernel, cur_user));
+        pct
+    }
+
+    #[cfg(not(windows))]
+    fn poll_cpu(&mut self) -> f32 {
+        0.0
+    }
+}
+
+impl Default for TelemetryCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+fn poll_memory() -> (f32, u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status: MEMORYSTATUSEX = unsafe { core::mem::zeroed() };
+    status.dwLength = core::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 || status.ullTotalPhys == 0 {
+        return (0.0, 0, 0);
+    }
+
+    let total = status.ullTotalPhys;
+    let used = total.saturating_sub(status.ullAvailPhys);
+    let pct = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    (pct, used, total)
+}
+
+#[cfg(not(windows))]
+fn poll_memory() -> (f32, u64, u64) {
+    (0.0, 0, 0)
+}
+
+#[cfg(windows)]
+#[inline]
+fn filetime_to_u64(ft: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+/// Computes delta guarding cleanly against NIC reset, sleep, or 64-bit counter wrap.
+#[inline]
+pub fn compute_counter_delta(prev: u64, current: u64) -> u64 {
+    current.saturating_sub(prev)
+}
+
+/// Converts byte delta and elapsed seconds into bytes/sec, rejecting sleep spikes (> 10s).
+#[inline]
+pub fn compute_rate_bps(delta_bytes: u64, elapsed_secs: f64) -> u64 {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.001 || elapsed_secs > 10.0 {
+        return 0;
+    }
+    ((delta_bytes as f64) / elapsed_secs).round().max(0.0) as u64
+}
+
+/// Computes CPU utilization percentage from two `GetSystemTimes` snapshots.
+#[inline]
+pub fn compute_cpu_percent(
+    prev_idle: u64,
+    prev_kernel: u64,
+    prev_user: u64,
+    cur_idle: u64,
+    cur_kernel: u64,
+    cur_user: u64,
+) -> f32 {
+    if cur_idle < prev_idle || cur_kernel < prev_kernel || cur_user < prev_user {
+        return 0.0;
+    }
+    let idle = cur_idle - prev_idle;
+    let kernel = cur_kernel - prev_kernel;
+    let user = cur_user - prev_user;
+    let total = kernel.saturating_add(user);
+    if total == 0 {
+        return 0.0;
+    }
+    let busy = total.saturating_sub(idle);
+    ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+}
+
+/// Decodes null-terminated UTF-16 directly into a stack `ArrayString` with zero heap allocation.
+fn decode_utf16_into<const N: usize>(wide: &[u16], out: &mut ArrayString<N>) {
+    out.clear();
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    for ch in char::decode_utf16(wide[..len].iter().copied()) {
+        let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if out.try_push(ch).is_err() {
+            break;
+        }
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    if needle.is_empty() || hb.len() < needle.len() {
+        return false;
+    }
+    hb.windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn is_virtual_description(text: &str) -> bool {
+    const PATTERNS: &[&[u8]] = &[
+        b"loopback",
+        b"teredo",
+        b"isatap",
+        b"pseudo",
+        b"vethernet",
+        b"vmware",
+        b"virtualbox",
+        b"hyper-v",
+        b"wintun",
+        b"tap-windows",
+        b"wireguard",
+        b"km-test",
+        b"qos packet",
+        b"lightweight filter",
+        b"wan miniport",
+        b"kernel debug",
+    ];
+    PATTERNS
+        .iter()
+        .any(|pattern| contains_ascii_ignore_case(text, pattern))
+}
+
+/// Formats throughput into a stack `ArrayString<32>` with zero heap allocation.
+pub fn format_rate_stack(bytes_per_sec: u64, unit: RateUnit) -> ArrayString<32> {
+    let mut out = ArrayString::new();
+    match unit {
+        RateUnit::BytesPerSec => {
+            const KB: f64 = 1024.0;
+            const MB: f64 = 1024.0 * 1024.0;
+            const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+            let v = bytes_per_sec as f64;
+            if bytes_per_sec < 1024 {
+                let _ = write!(out, "{bytes_per_sec} B/s");
+            } else if v < MB {
+                let scaled = v / KB;
+                if scaled >= 100.0 {
+                    let _ = write!(out, "{scaled:.0} KB/s");
+                } else {
+                    let _ = write!(out, "{scaled:.1} KB/s");
+                }
+            } else if v < GB {
+                let scaled = v / MB;
+                if scaled >= 100.0 {
+                    let _ = write!(out, "{scaled:.0} MB/s");
+                } else {
+                    let _ = write!(out, "{scaled:.1} MB/s");
+                }
+            } else {
+                let scaled = v / GB;
+                let _ = write!(out, "{scaled:.2} GB/s");
+            }
+        }
+        RateUnit::BitsPerSec => {
+            let bits = bytes_per_sec.saturating_mul(8);
+            const K: f64 = 1_000.0;
+            const M: f64 = 1_000_000.0;
+            const G: f64 = 1_000_000_000.0;
+            let v = bits as f64;
+            if bits < 1_000 {
+                let _ = write!(out, "{bits} bps");
+            } else if v < M {
+                let scaled = v / K;
+                if scaled >= 100.0 {
+                    let _ = write!(out, "{scaled:.0} Kbps");
+                } else {
+                    let _ = write!(out, "{scaled:.1} Kbps");
+                }
+            } else if v < G {
+                let scaled = v / M;
+                if scaled >= 100.0 {
+                    let _ = write!(out, "{scaled:.0} Mbps");
+                } else {
+                    let _ = write!(out, "{scaled:.1} Mbps");
+                }
+            } else {
+                let scaled = v / G;
+                let _ = write!(out, "{scaled:.2} Gbps");
+            }
+        }
+    }
+    out
+}
+
+/// Formats cumulative byte counts into a stack `ArrayString<32>` with zero heap allocation.
+pub fn format_bytes_stack(bytes: u64) -> ArrayString<32> {
+    let mut out = ArrayString::new();
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+
+    let v = bytes as f64;
+    if bytes < 1024 {
+        let _ = write!(out, "{bytes} B");
+    } else if v < MB {
+        let _ = write!(out, "{:.1} KB", v / KB);
+    } else if v < GB {
+        let _ = write!(out, "{:.1} MB", v / MB);
+    } else if v < TB {
+        let _ = write!(out, "{:.2} GB", v / GB);
+    } else {
+        let _ = write!(out, "{:.2} TB", v / TB);
+    }
+    out
+}
+
+pub fn format_rate(bytes_per_sec: u64, unit: RateUnit) -> String {
+    format_rate_stack(bytes_per_sec, unit).as_str().to_string()
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    format_bytes_stack(bytes).as_str().to_string()
+}
+
+pub fn format_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem_secs = secs % 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m {rem_secs}s")
+    } else {
+        format!("{rem_secs}s")
+    }
+}
+
+pub fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryRecord {
+    pub epoch_hour: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub max_rx_bps: u64,
+    pub max_tx_bps: u64,
+}
+
+/// Persistent hourly/daily traffic accumulator backed by compact JSONL (`history.jsonl`).
+#[derive(Clone, Debug, Default)]
+pub struct PersistentHistory {
+    records: BTreeMap<u64, HistoryRecord>,
+    line_count: usize,
+}
+
+impl PersistentHistory {
+    /// Loads existing JSONL delta records, merging them per `epoch_hour` and pruning > 45 days.
+    pub fn load_from_path(path: &Path) -> Self {
+        let mut history = Self::default();
+        let Ok(file) = File::open(path) else {
+            return history;
+        };
+        let reader = BufReader::new(file);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<HistoryRecord>(trimmed) {
+                history.line_count += 1;
+                history.merge_record(rec);
+            }
+        }
+        history.prune_older_than_days(current_unix_secs(), 45);
+        if history.line_count > 1200 {
+            let _ = history.rewrite_compacted(path);
+        }
+        history
+    }
+
+    fn merge_record(&mut self, rec: HistoryRecord) {
+        let entry = self.records.entry(rec.epoch_hour).or_insert(HistoryRecord {
+            epoch_hour: rec.epoch_hour,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            max_rx_bps: 0,
+            max_tx_bps: 0,
+        });
+        entry.rx_bytes = entry.rx_bytes.saturating_add(rec.rx_bytes);
+        entry.tx_bytes = entry.tx_bytes.saturating_add(rec.tx_bytes);
+        entry.max_rx_bps = entry.max_rx_bps.max(rec.max_rx_bps);
+        entry.max_tx_bps = entry.max_tx_bps.max(rec.max_tx_bps);
+    }
+
+    /// Merges a delta chunk in memory and appends one compact JSONL line to disk.
+    pub fn record_and_append(
+        &mut self,
+        path: &Path,
+        unix_secs: u64,
+        rx_bytes: u64,
+        tx_bytes: u64,
+        max_rx_bps: u64,
+        max_tx_bps: u64,
+    ) {
+        if rx_bytes == 0 && tx_bytes == 0 && max_rx_bps == 0 && max_tx_bps == 0 {
+            return;
+        }
+        let delta = HistoryRecord {
+            epoch_hour: unix_secs / 3600,
+            rx_bytes,
+            tx_bytes,
+            max_rx_bps,
+            max_tx_bps,
+        };
+        self.merge_record(delta);
+        self.prune_older_than_days(unix_secs, 45);
+
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            if let Ok(line) = serde_json::to_string(&delta) {
+                if writeln!(file, "{line}").is_ok() {
+                    self.line_count += 1;
+                }
+            }
+        }
+        if self.line_count > 1500 {
+            let _ = self.rewrite_compacted(path);
+        }
+    }
+
+    /// Compacts merged hourly records into a clean single-record-per-hour file.
+    pub fn rewrite_compacted(&mut self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_path = path.with_extension("jsonl.tmp");
+        {
+            let file = File::create(&tmp_path)?;
+            let mut writer = BufWriter::new(file);
+            for rec in self.records.values() {
+                let line = serde_json::to_string(rec)
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+                writeln!(writer, "{line}")?;
+            }
+            writer.flush()?;
+        }
+        fs::rename(&tmp_path, path)?;
+        self.line_count = self.records.len();
+        Ok(())
+    }
+
+    pub fn prune_older_than_days(&mut self, now_unix: u64, keep_days: u64) {
+        let cutoff_hour = now_unix.saturating_sub(keep_days * 86_400) / 3600;
+        self.records.retain(|&hour, _| hour >= cutoff_hour);
+    }
+
+    /// Aggregates 24 hourly buckets for the current local day.
+    pub fn aggregate_today_hourly(&self, now_unix: u64) -> Vec<HistoryBucket> {
+        aggregate_today_hourly_with_offset(&self.records, now_unix, local_utc_offset_secs())
+    }
+
+    /// Aggregates `days` daily buckets ending on today's local date.
+    pub fn aggregate_last_n_days(&self, now_unix: u64, days: usize) -> Vec<HistoryBucket> {
+        aggregate_last_n_days_with_offset(&self.records, now_unix, days, local_utc_offset_secs())
+    }
+}
+
+/// Deterministic hourly aggregation for Today (`00`..`23` in local time).
+pub fn aggregate_today_hourly_with_offset(
+    records: &BTreeMap<u64, HistoryRecord>,
+    now_unix: u64,
+    offset_secs: i64,
+) -> Vec<HistoryBucket> {
+    let local_now = (now_unix as i64) + offset_secs;
+    let today_day = local_now.div_euclid(86_400);
+
+    let mut buckets: Vec<HistoryBucket> = (0..24)
+        .map(|hour| HistoryBucket {
+            label: format!("{hour:02}"),
+            ..HistoryBucket::default()
+        })
+        .collect();
+
+    for rec in records.values() {
+        let rec_mid_utc = (rec.epoch_hour as i64) * 3600 + 1800;
+        let rec_local = rec_mid_utc + offset_secs;
+        let rec_day = rec_local.div_euclid(86_400);
+        if rec_day == today_day {
+            let hour = rec_local.rem_euclid(86_400) / 3600;
+            if let Some(bucket) = buckets.get_mut(hour as usize) {
+                bucket.rx_bytes = bucket.rx_bytes.saturating_add(rec.rx_bytes);
+                bucket.tx_bytes = bucket.tx_bytes.saturating_add(rec.tx_bytes);
+                bucket.peak_rx_bps = bucket.peak_rx_bps.max(rec.max_rx_bps);
+                bucket.peak_tx_bps = bucket.peak_tx_bps.max(rec.max_tx_bps);
+            }
+        }
+    }
+    buckets
+}
+
+/// Deterministic daily aggregation over the trailing `days` calendar days.
+pub fn aggregate_last_n_days_with_offset(
+    records: &BTreeMap<u64, HistoryRecord>,
+    now_unix: u64,
+    days: usize,
+    offset_secs: i64,
+) -> Vec<HistoryBucket> {
+    let count = days.max(1);
+    let local_now = (now_unix as i64) + offset_secs;
+    let today_day = local_now.div_euclid(86_400);
+    let first_day = today_day - (count as i64 - 1);
+
+    let mut buckets: Vec<HistoryBucket> = (0..count)
+        .map(|i| {
+            let day = first_day + i as i64;
+            let (_, month, dom) = civil_from_days(day);
+            HistoryBucket {
+                label: format!("{month:02}/{dom:02}"),
+                ..HistoryBucket::default()
+            }
+        })
+        .collect();
+
+    for rec in records.values() {
+        let rec_mid_utc = (rec.epoch_hour as i64) * 3600 + 1800;
+        let rec_local = rec_mid_utc + offset_secs;
+        let rec_day = rec_local.div_euclid(86_400);
+        if rec_day >= first_day && rec_day <= today_day {
+            let idx = (rec_day - first_day) as usize;
+            if let Some(bucket) = buckets.get_mut(idx) {
+                bucket.rx_bytes = bucket.rx_bytes.saturating_add(rec.rx_bytes);
+                bucket.tx_bytes = bucket.tx_bytes.saturating_add(rec.tx_bytes);
+                bucket.peak_rx_bps = bucket.peak_rx_bps.max(rec.max_rx_bps);
+                bucket.peak_tx_bps = bucket.peak_tx_bps.max(rec.max_tx_bps);
+            }
+        }
+    }
+    buckets
+}
+
+/// Aggregates in-memory 1 Hz samples into compact 5-minute buckets for the Last Hour bar chart.
+pub fn aggregate_last_hour_buckets(samples: &[TelemetrySample]) -> Vec<HistoryBucket> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let chunk_size = (samples.len() / 12).max(1);
+    let mut buckets = Vec::new();
+    let offset = local_utc_offset_secs();
+
+    for chunk in samples.chunks(chunk_size) {
+        let last_ts = chunk.last().map(|s| s.timestamp_unix).unwrap_or(0);
+        let local_secs = (last_ts as i64) + offset;
+        let sec_of_day = local_secs.rem_euclid(86_400);
+        let hh = sec_of_day / 3600;
+        let mm = (sec_of_day % 3600) / 60;
+
+        let mut rx_bytes: u64 = 0;
+        let mut tx_bytes: u64 = 0;
+        let mut peak_rx: u64 = 0;
+        let mut peak_tx: u64 = 0;
+        for s in chunk {
+            rx_bytes = rx_bytes.saturating_add(s.rx_bps);
+            tx_bytes = tx_bytes.saturating_add(s.tx_bps);
+            peak_rx = peak_rx.max(s.rx_bps);
+            peak_tx = peak_tx.max(s.tx_bps);
+        }
+        buckets.push(HistoryBucket {
+            label: format!("{hh:02}:{mm:02}"),
+            rx_bytes,
+            tx_bytes,
+            peak_rx_bps: peak_rx,
+            peak_tx_bps: peak_tx,
+        });
+    }
+    buckets
+}
+
+#[cfg(windows)]
+pub fn local_utc_offset_secs() -> i64 {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+
+    let mut local: SYSTEMTIME = unsafe { core::mem::zeroed() };
+    let mut utc: SYSTEMTIME = unsafe { core::mem::zeroed() };
+    unsafe {
+        GetLocalTime(&mut local);
+        GetSystemTime(&mut utc);
+    }
+
+    let local_secs = days_from_civil(local.wYear as i64, local.wMonth as u32, local.wDay as u32)
+        * 86_400
+        + (local.wHour as i64) * 3600
+        + (local.wMinute as i64) * 60
+        + (local.wSecond as i64);
+    let utc_secs = days_from_civil(utc.wYear as i64, utc.wMonth as u32, utc.wDay as u32)
+        * 86_400
+        + (utc.wHour as i64) * 3600
+        + (utc.wMinute as i64) * 60
+        + (utc.wSecond as i64);
+    local_secs - utc_secs
+}
+
+#[cfg(not(windows))]
+pub fn local_utc_offset_secs() -> i64 {
+    0
+}
+
+/// Converts proleptic Gregorian `(year, month, day)` to days since `1970-01-01`.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m_i = m as i64;
+    let doy = (153 * (m_i + if m_i > 2 { -3 } else { 9 }) + 2) / 5 + (d as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Converts days since `1970-01-01` back to proleptic Gregorian `(year, month, day)`.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_byte_and_bit_rates_accurately() {
+        assert_eq!(format_rate(0, RateUnit::BytesPerSec), "0 B/s");
+        assert_eq!(format_rate(512, RateUnit::BytesPerSec), "512 B/s");
+        assert_eq!(
+            format_rate(620 * 1024, RateUnit::BytesPerSec),
+            "620 KB/s"
+        );
+        assert_eq!(
+            format_rate(5_033_164, RateUnit::BytesPerSec),
+            "4.8 MB/s"
+        );
+        assert_eq!(
+            format_rate(2 * 1024 * 1024 * 1024, RateUnit::BytesPerSec),
+            "2.00 GB/s"
+        );
+
+        assert_eq!(format_rate(0, RateUnit::BitsPerSec), "0 bps");
+        assert_eq!(format_rate(125_000, RateUnit::BitsPerSec), "1.0 Mbps");
+        assert_eq!(format_rate(12_500_000, RateUnit::BitsPerSec), "100 Mbps");
+        assert_eq!(format_rate(150_000_000, RateUnit::BitsPerSec), "1.20 Gbps");
+    }
+
+    #[test]
+    fn counter_delta_and_rate_protect_against_wraps_and_sleep_spikes() {
+        assert_eq!(compute_counter_delta(5_000, 3_000), 0);
+        assert_eq!(compute_counter_delta(1_000, 2_500), 1_500);
+        assert_eq!(compute_rate_bps(1_000_000, 0.0), 0);
+        assert_eq!(compute_rate_bps(1_000_000, 30.0), 0);
+        assert_eq!(compute_rate_bps(500_000, 0.5), 1_000_000);
+    }
+
+    #[test]
+    fn cpu_percent_math_handles_edge_cases() {
+        assert!((compute_cpu_percent(100, 200, 100, 100, 200, 100) - 0.0).abs() < 0.01);
+        assert!((compute_cpu_percent(100, 200, 100, 50, 200, 100) - 0.0).abs() < 0.01);
+        let pct = compute_cpu_percent(0, 0, 0, 75, 50, 50);
+        assert!((pct - 25.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn ring_buffer_rollover_preserves_latest_3600_samples() {
+        let mut ring = SampleRingBuffer::new();
+        for i in 1..=4000_u64 {
+            ring.push(TelemetrySample {
+                timestamp_unix: i,
+                rx_bps: i * 10,
+                tx_bps: i * 5,
+                cpu_pct: 25.0,
+                mem_pct: 50.0,
+                mem_used_bytes: 1024,
+                mem_total_bytes: 2048,
+            });
+        }
+        assert_eq!(ring.len(), RING_CAPACITY);
+        assert_eq!(ring.latest().unwrap().timestamp_unix, 4000);
+
+        let all = ring.copy_recent(RING_CAPACITY);
+        assert_eq!(all.len(), RING_CAPACITY);
+        assert_eq!(all.first().unwrap().timestamp_unix, 401);
+        assert_eq!(all.last().unwrap().timestamp_unix, 4000);
+
+        let stats = ring.session_stats();
+        assert_eq!(stats.peak_rx_bps, 40_000);
+        assert_eq!(stats.peak_tx_bps, 20_000);
+    }
+
+    #[test]
+    fn persistent_history_saves_reloads_and_aggregates_days_and_hours() {
+        let dir = std::env::temp_dir().join(format!("netflash_hist_test_{}", std::process::id()));
+        let path = dir.join("history.jsonl");
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2026-06-15 12:30:00 UTC
+        let base_unix = days_from_civil(2026, 6, 15) as u64 * 86_400 + 12 * 3600 + 1800;
+        let mut hist = PersistentHistory::default();
+        hist.record_and_append(&path, base_unix, 1000, 500, 200, 100);
+        hist.record_and_append(&path, base_unix + 10, 2000, 500, 350, 150);
+        hist.record_and_append(&path, base_unix - 2 * 86_400, 4000, 1000, 500, 200);
+
+        let reloaded = PersistentHistory::load_from_path(&path);
+        let hourly = aggregate_today_hourly_with_offset(&reloaded.records, base_unix, 0);
+        assert_eq!(hourly.len(), 24);
+        assert_eq!(hourly[12].rx_bytes, 3000);
+        assert_eq!(hourly[12].tx_bytes, 1000);
+        assert_eq!(hourly[12].peak_rx_bps, 350);
+
+        let seven = aggregate_last_n_days_with_offset(&reloaded.records, base_unix, 7, 0);
+        assert_eq!(seven.len(), 7);
+        assert_eq!(seven[4].label, "06/13");
+        assert_eq!(seven[4].rx_bytes, 4000);
+        assert_eq!(seven[6].label, "06/15");
+        assert_eq!(seven[6].rx_bytes, 3000);
+
+        let thirty = aggregate_last_n_days_with_offset(&reloaded.records, base_unix, 30, 0);
+        assert_eq!(thirty.len(), 30);
+        assert_eq!(thirty[29].rx_bytes, 3000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
