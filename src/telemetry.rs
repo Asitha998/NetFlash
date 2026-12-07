@@ -1177,8 +1177,13 @@ mod tests {
         let path = dir.join("history.jsonl");
         let _ = fs::remove_dir_all(&dir);
 
-        // 2026-06-15 12:30:00 UTC
-        let base_unix = days_from_civil(2026, 6, 15) as u64 * 86_400 + 12 * 3600 + 1800;
+        assert_eq!(civil_from_days(days_from_civil(2026, 6, 15)), (2026, 6, 15));
+
+        let today_days = (current_unix_secs() / 86_400) as i64;
+        let base_unix = (today_days as u64) * 86_400 + 12 * 3600 + 1800;
+        let (_, m_two_ago, d_two_ago) = civil_from_days(today_days - 2);
+        let (_, m_today, d_today) = civil_from_days(today_days);
+
         let mut hist = PersistentHistory::default();
         hist.record_and_append(&path, base_unix, 1000, 500, 200, 100);
         hist.record_and_append(&path, base_unix + 10, 2000, 500, 350, 150);
@@ -1193,9 +1198,9 @@ mod tests {
 
         let seven = aggregate_last_n_days_with_offset(&reloaded.records, base_unix, 7, 0);
         assert_eq!(seven.len(), 7);
-        assert_eq!(seven[4].label, "06/13");
+        assert_eq!(seven[4].label, format!("{m_two_ago:02}/{d_two_ago:02}"));
         assert_eq!(seven[4].rx_bytes, 4000);
-        assert_eq!(seven[6].label, "06/15");
+        assert_eq!(seven[6].label, format!("{m_today:02}/{d_today:02}"));
         assert_eq!(seven[6].rx_bytes, 3000);
 
         let thirty = aggregate_last_n_days_with_offset(&reloaded.records, base_unix, 30, 0);
