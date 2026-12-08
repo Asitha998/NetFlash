@@ -4,7 +4,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
 
 use crate::app_tracker::{AppNetworkTracker, FlyoutAppSlot, PersistentAppHistory};
 use crate::config::{self, AppConfig};
@@ -122,6 +124,10 @@ pub fn run_daemon() {
     };
 
     let initial_config = AppConfig::load();
+    // Self-heal Run registry entry if the user moved or replaced netflash.exe.
+    if initial_config.launch_at_startup {
+        let _ = config::sync_windows_startup(true);
+    }
     let history_file = config::history_path();
     let history = PersistentHistory::load_from_path(&history_file);
     let app_history_file = config::app_history_path();
@@ -157,73 +163,35 @@ pub fn run_daemon() {
         app_tick_counter: 0,
     }));
 
-    let tray_menu = Menu::new();
-    let open_item = MenuItem::new("Open Dashboard", true, None);
-    let sep1 = PredefinedMenuItem::separator();
-    let show_widget_item = CheckMenuItem::new(
-        "Show Taskbar Speed Widget",
-        true,
-        initial_config.show_taskbar_widget,
-        None,
-    );
-    let show_cpu_item = CheckMenuItem::new(
-        "Show CPU in Taskbar",
-        true,
-        initial_config.show_cpu,
-        None,
-    );
-    let show_ram_item = CheckMenuItem::new(
-        "Show RAM in Taskbar",
-        true,
-        initial_config.show_ram,
-        None,
-    );
-    let show_flyout_item = CheckMenuItem::new(
-        "Show Taskbar Hover Summary",
-        true,
-        initial_config.show_hover_flyout,
-        None,
-    );
-    let sep2 = PredefinedMenuItem::separator();
-    let startup_item = CheckMenuItem::new(
-        "Launch at Windows Sign-In",
-        true,
-        initial_config.launch_at_startup,
-        None,
-    );
-    let sep3 = PredefinedMenuItem::separator();
-    let quit_item = MenuItem::new("Quit", true, None);
+    wait_for_shell_tray_ready(Duration::from_secs(10));
 
-    let _ = tray_menu.append_items(&[
-        &open_item,
-        &sep1,
-        &show_widget_item,
-        &show_cpu_item,
-        &show_ram_item,
-        &show_flyout_item,
-        &sep2,
-        &startup_item,
-        &sep3,
-        &quit_item,
-    ]);
+    let tray_glyph = build_tray_icon();
+    let mut _tray_icon: Option<TrayIcon> = None;
+    let mut built_handles: Option<TrayMenuHandles> = None;
+    for attempt in 0..5 {
+        let (tray_menu, handles) = create_tray_menu(&initial_config);
+        match TrayIconBuilder::new()
+            .with_icon(tray_glyph.clone())
+            .with_tooltip("NetFlash \u{2014} Network & System Monitor")
+            .with_menu(Box::new(tray_menu))
+            .build()
+        {
+            Ok(icon) => {
+                _tray_icon = Some(icon);
+                built_handles = Some(handles);
+                break;
+            }
+            Err(_) if attempt < 4 => {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(_) => {
+                built_handles = Some(handles);
+            }
+        }
+    }
 
-    let icon = build_tray_icon();
-    let _tray_icon = TrayIconBuilder::new()
-        .with_icon(icon)
-        .with_tooltip("NetFlash \u{2014} Network & System Monitor")
-        .with_menu(Box::new(tray_menu))
-        .build()
-        .ok();
-
-    let menu_handles = Rc::new(TrayMenuHandles {
-        open_item,
-        show_widget_item,
-        show_cpu_item,
-        show_ram_item,
-        show_flyout_item,
-        startup_item,
-        quit_item,
-    });
+    let menu_handles =
+        Rc::new(built_handles.unwrap_or_else(|| create_tray_menu(&initial_config).1));
 
     let launch_throttle = Arc::new(LaunchThrottle::new());
     let shared_for_read = Arc::clone(&shared);
@@ -520,7 +488,7 @@ pub fn run_daemon() {
                     guard.config.launch_at_startup
                 };
 
-                if clean_cfg.launch_at_startup != prev_startup {
+                if clean_cfg.launch_at_startup != prev_startup || clean_cfg.launch_at_startup {
                     if let Err(err) = config::sync_windows_startup(clean_cfg.launch_at_startup) {
                         return IpcResponse::Error(format!(
                             "Failed to update Windows startup entry: {err}"
@@ -581,6 +549,92 @@ pub fn run_daemon() {
             .record_deltas_and_append(&app_history_file, ts, &app_deltas);
     }
 }
+
+fn create_tray_menu(cfg: &AppConfig) -> (Menu, TrayMenuHandles) {
+    let tray_menu = Menu::new();
+    let open_item = MenuItem::new("Open Dashboard", true, None);
+    let sep1 = PredefinedMenuItem::separator();
+    let show_widget_item = CheckMenuItem::new(
+        "Show Taskbar Speed Widget",
+        true,
+        cfg.show_taskbar_widget,
+        None,
+    );
+    let show_cpu_item = CheckMenuItem::new("Show CPU in Taskbar", true, cfg.show_cpu, None);
+    let show_ram_item = CheckMenuItem::new("Show RAM in Taskbar", true, cfg.show_ram, None);
+    let show_flyout_item = CheckMenuItem::new(
+        "Show Taskbar Hover Summary",
+        true,
+        cfg.show_hover_flyout,
+        None,
+    );
+    let sep2 = PredefinedMenuItem::separator();
+    let startup_item = CheckMenuItem::new(
+        "Launch at Windows Sign-In",
+        true,
+        cfg.launch_at_startup,
+        None,
+    );
+    let sep3 = PredefinedMenuItem::separator();
+    let quit_item = MenuItem::new("Quit", true, None);
+
+    let _ = tray_menu.append_items(&[
+        &open_item,
+        &sep1,
+        &show_widget_item,
+        &show_cpu_item,
+        &show_ram_item,
+        &show_flyout_item,
+        &sep2,
+        &startup_item,
+        &sep3,
+        &quit_item,
+    ]);
+
+    let handles = TrayMenuHandles {
+        open_item,
+        show_widget_item,
+        show_cpu_item,
+        show_ram_item,
+        show_flyout_item,
+        startup_item,
+        quit_item,
+    };
+    (tray_menu, handles)
+}
+
+#[cfg(windows)]
+fn wait_for_shell_tray_ready(max_wait: Duration) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW};
+
+    let shell_tray_w: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+    let notify_tray_w: Vec<u16> = "TrayNotifyWnd\0".encode_utf16().collect();
+    let deadline = Instant::now() + max_wait;
+
+    loop {
+        let tb_hwnd = unsafe { FindWindowW(shell_tray_w.as_ptr(), core::ptr::null()) };
+        if !tb_hwnd.is_null() {
+            let notify_hwnd = unsafe {
+                FindWindowExW(
+                    tb_hwnd,
+                    core::ptr::null_mut(),
+                    notify_tray_w.as_ptr(),
+                    core::ptr::null(),
+                )
+            };
+            if !notify_hwnd.is_null() {
+                return;
+            }
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_shell_tray_ready(_max_wait: Duration) {}
 
 fn update_daemon_flag(
     shared: &Arc<Mutex<DaemonShared>>,

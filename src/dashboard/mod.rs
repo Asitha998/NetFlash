@@ -305,7 +305,7 @@ impl NetFlashDashboard {
                         Ok(IpcResponse::Error(msg)) => Err(msg),
                         Ok(_) => Ok(true),
                         Err(_) => {
-                            if clean.launch_at_startup != prev_startup {
+                            if clean.launch_at_startup != prev_startup || clean.launch_at_startup {
                                 config::sync_windows_startup(clean.launch_at_startup)
                                     .map_err(|e| format!("Startup setting failed: {e}"))?;
                             }

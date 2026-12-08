@@ -272,6 +272,17 @@ pub fn app_history_path() -> PathBuf {
     config_dir().join("app_history.jsonl")
 }
 
+/// Formats an executable path into a clean quoted command line for Windows Run entries.
+pub fn format_startup_command(exe_path: &Path) -> String {
+    let raw = exe_path.to_string_lossy();
+    let normalized = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(ToString::to_string))
+        .unwrap_or_else(|| raw.into_owned());
+    format!("\"{normalized}\"")
+}
+
 /// Registers or removes NetFlash from the current user's Windows sign-in Run key.
 #[cfg(windows)]
 pub fn sync_windows_startup(enabled: bool) -> io::Result<()> {
@@ -308,7 +319,7 @@ pub fn sync_windows_startup(enabled: bool) -> io::Result<()> {
 
     let result = if enabled {
         let exe_path = std::env::current_exe()?;
-        let command = format!("\"{}\"", exe_path.display());
+        let command = format_startup_command(&exe_path);
         let mut wide: Vec<u16> = command.encode_utf16().collect();
         wide.push(0);
         let byte_len = (wide.len() * core::mem::size_of::<u16>()) as u32;
@@ -323,6 +334,7 @@ pub fn sync_windows_startup(enabled: bool) -> io::Result<()> {
             )
         };
         if set_status == ERROR_SUCCESS {
+            clear_startup_approved_flag(&val_name_w);
             Ok(())
         } else {
             Err(io::Error::from_raw_os_error(set_status as i32))
@@ -340,6 +352,35 @@ pub fn sync_windows_startup(enabled: bool) -> io::Result<()> {
         RegCloseKey(hkey);
     }
     result
+}
+
+#[cfg(windows)]
+fn clear_startup_approved_flag(val_name_w: &[u16]) {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+    };
+
+    let subkey_w: Vec<u16> =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\0"
+            .encode_utf16()
+            .collect();
+    let mut approved_hkey: HKEY = core::ptr::null_mut();
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_WRITE,
+            &mut approved_hkey,
+        )
+    };
+    if open_status == ERROR_SUCCESS {
+        unsafe {
+            RegDeleteValueW(approved_hkey, val_name_w.as_ptr());
+            RegCloseKey(approved_hkey);
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -489,5 +530,17 @@ mod tests {
         assert_eq!(legacy_loaded.speed_order, SpeedRowOrder::UploadTop);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_command_strips_verbatim_prefix_and_quotes_spaces() {
+        let normal = format_startup_command(Path::new(r"C:\Program Files\NetFlash\netflash.exe"));
+        assert_eq!(normal, r#""C:\Program Files\NetFlash\netflash.exe""#);
+
+        let verbatim = format_startup_command(Path::new(r"\\?\C:\Users\Test User\netflash.exe"));
+        assert_eq!(verbatim, r#""C:\Users\Test User\netflash.exe""#);
+
+        let unc = format_startup_command(Path::new(r"\\?\UNC\server\share\netflash.exe"));
+        assert_eq!(unc, r#""\\server\share\netflash.exe""#);
     }
 }
