@@ -1,6 +1,7 @@
 mod app_icons;
 mod charts;
 mod theme;
+mod updater;
 mod views;
 
 use std::fs::File;
@@ -24,6 +25,12 @@ use crate::telemetry::{
     current_unix_secs,
 };
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DashboardLaunchOptions {
+    pub open_settings: bool,
+    pub expand_uninstall: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DashboardTab {
     Overview,
@@ -42,6 +49,12 @@ pub struct NetFlashDashboard {
     pub(super) status_message: Option<(SharedString, bool)>,
     pub(super) focus_handle: FocusHandle,
     pub(super) icon_cache: app_icons::AppIconCache,
+    pub(super) update_status: updater::UpdateStatus,
+    pub(super) releases: Vec<updater::ReleaseInfo>,
+    pub(super) pending_downgrade: Option<updater::ReleaseInfo>,
+    pub(super) show_uninstall_confirm: bool,
+    pub(super) uninstall_delete_data: bool,
+    pub(super) uninstall_in_progress: bool,
     fallback_collector: Arc<Mutex<TelemetryCollector>>,
     tick_count: u64,
 }
@@ -53,7 +66,7 @@ impl Focusable for NetFlashDashboard {
 }
 
 impl NetFlashDashboard {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(options: DashboardLaunchOptions, cx: &mut Context<Self>) -> Self {
         let mut fallback = TelemetryCollector::new();
         let initial_cfg = AppConfig::load();
 
@@ -75,12 +88,19 @@ impl NetFlashDashboard {
                     top_apps: Vec::new(),
                     exact_app_counters: false,
                     app_tracking_mode: standalone_app_tracking_mode(&initial_cfg),
+                    open_uninstall_pending: false,
                 };
                 (snap, false)
             }
         };
 
         let config = live.config.clone();
+        let open_uninstall = options.expand_uninstall || live.open_uninstall_pending;
+        let initial_tab = if options.open_settings || open_uninstall {
+            DashboardTab::Settings
+        } else {
+            DashboardTab::Overview
+        };
         let initial_history = match ipc::send_request(&IpcRequest::GetHistory {
             range: HistoryRange::LastHour,
         }) {
@@ -90,7 +110,7 @@ impl NetFlashDashboard {
 
         let fallback_collector = Arc::new(Mutex::new(fallback));
         let mut view = Self {
-            active_tab: DashboardTab::Overview,
+            active_tab: initial_tab,
             history_range: HistoryRange::LastHour,
             live,
             history: initial_history,
@@ -99,12 +119,146 @@ impl NetFlashDashboard {
             status_message: None,
             focus_handle: cx.focus_handle(),
             icon_cache: app_icons::AppIconCache::new(),
+            update_status: updater::UpdateStatus::Idle,
+            releases: Vec::new(),
+            pending_downgrade: None,
+            show_uninstall_confirm: open_uninstall,
+            uninstall_delete_data: false,
+            uninstall_in_progress: false,
             fallback_collector,
             tick_count: 0,
         };
         view.enqueue_missing_icons(cx);
+        view.check_for_updates_async(false, cx);
         view.start_live_loop(cx);
         view
+    }
+
+    pub(super) fn check_for_updates_async(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_status,
+            updater::UpdateStatus::Checking | updater::UpdateStatus::Installing(_)
+        ) || self.uninstall_in_progress
+        {
+            return;
+        }
+
+        if manual && self.config.suppressed_update_version.is_some() {
+            let mut next = self.config.clone();
+            next.suppressed_update_version = None;
+            self.apply_config_change(next, cx);
+        }
+
+        let include_prereleases = self.config.show_prerelease_updates;
+        self.update_status = updater::UpdateStatus::Checking;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { updater::fetch_releases(include_prereleases) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(list) => {
+                        view.releases = list;
+                        let suppressed = if manual {
+                            None
+                        } else {
+                            view.config.suppressed_update_version.as_deref()
+                        };
+                        if let Some(newer) = updater::latest_available_update(
+                            &view.releases,
+                            updater::current_semver(),
+                            suppressed,
+                        ) {
+                            view.update_status =
+                                updater::UpdateStatus::Available(newer.tag_name.clone());
+                        } else {
+                            view.update_status = updater::UpdateStatus::UpToDate;
+                        }
+                    }
+                    Err(err) => {
+                        view.update_status = if manual {
+                            updater::UpdateStatus::Error(err)
+                        } else {
+                            updater::UpdateStatus::Idle
+                        };
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn install_release_async(
+        &mut self,
+        release: updater::ReleaseInfo,
+        is_downgrade: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.update_status, updater::UpdateStatus::Installing(_))
+            || self.uninstall_in_progress
+        {
+            return;
+        }
+        self.pending_downgrade = None;
+        self.update_status = updater::UpdateStatus::Installing(release.tag_name.clone());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { updater::download_and_install_release(&release, is_downgrade) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match outcome {
+                    Ok(exe_path) => {
+                        let _ = std::process::Command::new(exe_path).spawn();
+                        cx.quit();
+                    }
+                    Err(err) => {
+                        view.update_status = updater::UpdateStatus::Error(err.clone());
+                        view.status_message = Some((err.into(), false));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn confirm_uninstall_async(&mut self, cx: &mut Context<Self>) {
+        if self.uninstall_in_progress
+            || matches!(self.update_status, updater::UpdateStatus::Installing(_))
+        {
+            return;
+        }
+        self.uninstall_in_progress = true;
+        let delete_data = self.uninstall_delete_data;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { updater::perform_uninstall(delete_data) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match outcome {
+                    Ok(()) => cx.quit(),
+                    Err(err) => {
+                        view.uninstall_in_progress = false;
+                        view.status_message = Some((err.into(), false));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Lazily extracts missing 20px icons off the UI thread for rows visible in the active tab.
@@ -191,6 +345,7 @@ impl NetFlashDashboard {
                                     app_tracking_mode: standalone_app_tracking_mode(
                                         &AppConfig::load(),
                                     ),
+                                    open_uninstall_pending: false,
                                 };
                                 (snap, false)
                             }
@@ -203,7 +358,13 @@ impl NetFlashDashboard {
                         let (snap, is_connected) = live_result;
                         view.connected_to_daemon = is_connected;
                         view.config = snap.config.clone();
+                        let open_uninstall = snap.open_uninstall_pending;
                         view.live = snap;
+                        if open_uninstall {
+                            view.active_tab = DashboardTab::Settings;
+                            view.show_uninstall_confirm = true;
+                            view.pending_downgrade = None;
+                        }
                         view.tick_count = view.tick_count.wrapping_add(1);
                         view.enqueue_missing_icons(cx);
                         let do_hist = tab == DashboardTab::History && view.tick_count % 3 == 0;
@@ -565,7 +726,7 @@ impl Render for NetFlashDashboard {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(self.render_top_bar(viewport_w))
+                    .child(self.render_top_bar(viewport_w, cx))
                     .children(self.render_status_banner(cx))
                     .child(body),
             )
@@ -573,8 +734,8 @@ impl Render for NetFlashDashboard {
 }
 
 /// Launches the on-demand GPUI dashboard window and exits the child process completely on close.
-pub fn run_dashboard() {
-    Application::new().run(|cx: &mut App| {
+pub fn run_dashboard(launch_options: DashboardLaunchOptions) {
+    Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
         cx.open_window(
             WindowOptions {
@@ -587,7 +748,7 @@ pub fn run_dashboard() {
                 ..Default::default()
             },
             |window, cx| {
-                let view = cx.new(NetFlashDashboard::new);
+                let view = cx.new(|cx| NetFlashDashboard::new(launch_options, cx));
                 window.focus(&view.focus_handle(cx));
                 view
             },

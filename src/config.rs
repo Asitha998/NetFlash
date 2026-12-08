@@ -153,6 +153,8 @@ pub struct AppConfig {
     pub poll_interval_ms: u64,
     pub selected_adapter: Option<String>,
     pub launch_at_startup: bool,
+    pub show_prerelease_updates: bool,
+    pub suppressed_update_version: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -178,6 +180,8 @@ impl Default for AppConfig {
             poll_interval_ms: 1000,
             selected_adapter: None,
             launch_at_startup: false,
+            show_prerelease_updates: false,
+            suppressed_update_version: None,
         }
     }
 }
@@ -197,6 +201,10 @@ impl AppConfig {
             if adapter.trim().is_empty() {
                 self.selected_adapter = None;
             }
+        }
+        if let Some(ref suppressed) = self.suppressed_update_version {
+            let trimmed = suppressed.trim().to_string();
+            self.suppressed_update_version = (!trimmed.is_empty()).then_some(trimmed);
         }
         if !self.show_network && !self.show_cpu && !self.show_ram {
             self.show_network = true;
@@ -286,21 +294,33 @@ pub fn installed_exe_path() -> PathBuf {
     config_dir().join("netflash.exe")
 }
 
-/// Removes any leftover `.exe.old` swap file created during an in-place update.
+/// Removes leftover `.exe.old` and `.exe.new` swap files created during in-place updates
+/// in both `%LOCALAPPDATA%\NetFlash\` and the running executable's directory.
 pub fn cleanup_old_exe() {
-    let old = installed_exe_path().with_extension("exe.old");
-    if old.exists() {
-        let _ = fs::remove_file(old);
+    for base in [Some(installed_exe_path()), std::env::current_exe().ok()]
+        .into_iter()
+        .flatten()
+    {
+        for ext in ["exe.old", "exe.new"] {
+            let candidate = base.with_extension(ext);
+            if candidate.exists() {
+                let _ = fs::remove_file(candidate);
+            }
+        }
     }
 }
 
-fn normalize_exe_path(path: &Path) -> String {
+/// Strips Windows verbatim prefixes (`\\?\` / `\\?\UNC\`) for readable CLI and registry paths.
+pub fn strip_verbatim_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let stripped = raw
-        .strip_prefix(r"\\?\UNC\")
+    raw.strip_prefix(r"\\?\UNC\")
         .map(|rest| format!(r"\\{rest}"))
         .or_else(|| raw.strip_prefix(r"\\?\").map(ToString::to_string))
-        .unwrap_or_else(|| raw.into_owned());
+        .unwrap_or_else(|| raw.into_owned())
+}
+
+fn normalize_exe_path(path: &Path) -> String {
+    let stripped = strip_verbatim_path(path);
     let unified = stripped.replace('/', "\\");
     let trimmed = unified.trim_end_matches('\\');
     if cfg!(windows) {
@@ -392,12 +412,7 @@ pub fn install_to_appdata_from(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Formats an executable path into a clean quoted command line for Windows Run entries.
 pub fn format_startup_command(exe_path: &Path) -> String {
-    let raw = exe_path.to_string_lossy();
-    let normalized = raw
-        .strip_prefix(r"\\?\UNC\")
-        .map(|rest| format!(r"\\{rest}"))
-        .or_else(|| raw.strip_prefix(r"\\?\").map(ToString::to_string))
-        .unwrap_or_else(|| raw.into_owned());
+    let normalized = strip_verbatim_path(exe_path);
     format!("\"{normalized}\"")
 }
 
@@ -585,6 +600,8 @@ mod tests {
         assert!(cfg.auto_hide_fullscreen);
         assert_eq!(cfg.selected_adapter, None);
         assert!(!cfg.launch_at_startup);
+        assert!(!cfg.show_prerelease_updates);
+        assert_eq!(cfg.suppressed_update_version, None);
     }
 
     #[test]
@@ -598,6 +615,7 @@ mod tests {
             daily_budget_gb: 5000,
             poll_interval_ms: 250,
             selected_adapter: Some("   ".to_string()),
+            suppressed_update_version: Some("   ".to_string()),
             ..AppConfig::default()
         }
         .sanitized();
@@ -608,6 +626,7 @@ mod tests {
         assert_eq!(cfg.daily_budget_gb, 1000);
         assert_eq!(cfg.poll_interval_ms, 500);
         assert_eq!(cfg.selected_adapter, None);
+        assert_eq!(cfg.suppressed_update_version, None);
     }
 
     #[test]
@@ -636,13 +655,15 @@ mod tests {
             poll_interval_ms: 500,
             selected_adapter: Some("Ethernet".to_string()),
             launch_at_startup: true,
+            show_prerelease_updates: true,
+            suppressed_update_version: Some("v0.2.0".to_string()),
         };
 
         original.save_to_path(&path).expect("save config");
         let loaded = AppConfig::load_from_path(&path);
         assert_eq!(loaded, original);
 
-        // Verify legacy TOML without font/weight/speed_order loads cleanly with new defaults.
+        // Verify legacy TOML without font/weight/speed_order/updater fields loads cleanly with defaults.
         let legacy_toml = "show_taskbar_widget = true\nfont_size_px = 13\n";
         fs::write(&path, legacy_toml).expect("write legacy config");
         let legacy_loaded = AppConfig::load_from_path(&path);
@@ -651,6 +672,8 @@ mod tests {
         assert_eq!(legacy_loaded.font_weight, TaskbarFontWeight::Regular);
         assert_eq!(legacy_loaded.speed_order, SpeedRowOrder::UploadTop);
         assert!(!legacy_loaded.exact_app_tracking);
+        assert!(!legacy_loaded.show_prerelease_updates);
+        assert_eq!(legacy_loaded.suppressed_update_version, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -10,7 +10,7 @@ use crate::config::{
     AppConfig, RateUnit, SpeedRowOrder, TaskbarFont, TaskbarFontWeight, WidgetColorStyle,
     WidgetLayout,
 };
-use crate::dashboard::{DashboardTab, NetFlashDashboard, charts, theme};
+use crate::dashboard::{DashboardTab, NetFlashDashboard, charts, theme, updater};
 use crate::ipc::HistoryRange;
 use crate::telemetry::{self, AdapterSnapshot, TelemetrySample};
 
@@ -246,9 +246,38 @@ impl NetFlashDashboard {
             )
     }
 
-    pub(super) fn render_top_bar(&self, viewport_w: f32) -> impl IntoElement {
+    pub(super) fn render_top_bar(
+        &self,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let compact = viewport_w > 0.0 && viewport_w < 1040.0;
         let narrow = viewport_w > 0.0 && viewport_w < 860.0;
+
+        let update_pill = match &self.update_status {
+            updater::UpdateStatus::Available(tag) => Some(
+                div()
+                    .id("top-update-available-btn")
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_full()
+                    .bg(theme::color_alpha(theme::ACCENT_CYAN, 26))
+                    .border_1()
+                    .border_color(theme::color_alpha(theme::ACCENT_CYAN, 110))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::color(theme::ACCENT_CYAN))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::color_alpha(theme::ACCENT_CYAN, 42)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.switch_tab(DashboardTab::Settings, cx);
+                    }))
+                    .child(format!("Update available ({tag})"))
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
 
         let (title, subtitle) = match self.active_tab {
             DashboardTab::Overview => (
@@ -315,6 +344,7 @@ impl NetFlashDashboard {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
+                    .children(update_pill)
                     .child(vital_chip(
                         theme::ACCENT_AMBER,
                         "\u{2191}",
@@ -1537,9 +1567,498 @@ impl NetFlashDashboard {
                         this.apply_config_change(next, cx);
                     },
                 ),
-            ));
+            ))
+            .child(self.render_updates_section(compact, cx))
+            .child(self.render_remove_section(compact, cx));
 
         scroll_page("settings-scroll", compact, col)
+    }
+
+    fn render_updates_section(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let current_ver = updater::current_semver();
+        let busy = matches!(
+            self.update_status,
+            updater::UpdateStatus::Checking | updater::UpdateStatus::Installing(_)
+        ) || self.uninstall_in_progress;
+
+        let (status_label, status_color) = match &self.update_status {
+            updater::UpdateStatus::Idle => (
+                "Automatic update nagging is off; check manually anytime".to_string(),
+                theme::TEXT_MUTED,
+            ),
+            updater::UpdateStatus::Checking => (
+                "Checking GitHub Releases for Asitha998/NetFlash...".to_string(),
+                theme::ACCENT_CYAN,
+            ),
+            updater::UpdateStatus::UpToDate => (
+                format!("Up to date on v{}", updater::CURRENT_VERSION),
+                theme::ACCENT_EMERALD,
+            ),
+            updater::UpdateStatus::Available(tag) => (
+                format!("Update available: {tag}"),
+                theme::ACCENT_CYAN,
+            ),
+            updater::UpdateStatus::Installing(tag) => (
+                format!("Downloading & verifying {tag}..."),
+                theme::ACCENT_AMBER,
+            ),
+            updater::UpdateStatus::Error(err) => (format!("Update error: {err}"), theme::STATUS_CRIT),
+        };
+
+        let mut release_rows: Vec<AnyElement> = Vec::with_capacity(self.releases.len());
+        for (idx, rel) in self.releases.iter().enumerate() {
+            let is_current = rel.version == current_ver && !rel.prerelease;
+            let is_downgrade = rel.version < current_ver;
+            let pre_badge = rel.prerelease.then(|| {
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(theme::color_alpha(theme::ACCENT_AMBER, 24))
+                    .border_1()
+                    .border_color(theme::color_alpha(theme::ACCENT_AMBER, 85))
+                    .text_xs()
+                    .text_color(theme::color(theme::ACCENT_AMBER))
+                    .child("Pre-release")
+            });
+
+            let action_el = if !rel.is_installable() {
+                div()
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme::color(theme::BG_ELEVATED))
+                    .text_xs()
+                    .text_color(theme::color(theme::TEXT_MUTED))
+                    .child("Unavailable")
+                    .into_any_element()
+            } else if is_current {
+                div()
+                    .flex_shrink_0()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme::color_alpha(theme::ACCENT_EMERALD, 26))
+                    .border_1()
+                    .border_color(theme::color_alpha(theme::ACCENT_EMERALD, 90))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::color(theme::ACCENT_EMERALD))
+                    .child("Current")
+                    .into_any_element()
+            } else {
+                let accent = if is_downgrade {
+                    theme::ACCENT_AMBER
+                } else {
+                    theme::ACCENT_CYAN
+                };
+                let label = if is_downgrade { "Downgrade" } else { "Install" };
+                let rel_clone = rel.clone();
+                let mut btn = div()
+                    .id(("rel-action", idx))
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme::color_alpha(accent, 26))
+                    .border_1()
+                    .border_color(theme::color_alpha(accent, 100))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::color(theme::TEXT_PRIMARY));
+                if !busy {
+                    btn = btn
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme::color_alpha(accent, 44)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_downgrade {
+                                this.pending_downgrade = Some(rel_clone.clone());
+                                cx.notify();
+                            } else {
+                                this.install_release_async(rel_clone.clone(), false, cx);
+                            }
+                        }));
+                }
+                btn.child(label).into_any_element()
+            };
+
+            release_rows.push(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme::color(theme::BORDER_SUBTLE))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::color(theme::TEXT_PRIMARY))
+                                    .child(rel.tag_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::color(theme::TEXT_MUTED))
+                                    .child(rel.published_date.clone()),
+                            )
+                            .children(pre_badge),
+                    )
+                    .child(action_el)
+                    .into_any_element(),
+            );
+        }
+
+        let downgrade_confirm_el = if let Some(ref target) = self.pending_downgrade {
+            let target_clone = target.clone();
+            Some(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(theme::color_alpha(theme::ACCENT_AMBER, 20))
+                    .border_1()
+                    .border_color(theme::color_alpha(theme::ACCENT_AMBER, 100))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::color(theme::ACCENT_AMBER))
+                            .child(format!("Confirm downgrade to {}?", target.tag_name)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::color(theme::TEXT_SECONDARY))
+                            .child("Older versions may ignore newer settings. config.toml will be backed up to config.toml.bak before replacing the executable."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("confirm-downgrade-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .bg(theme::color_alpha(theme::ACCENT_AMBER, 38))
+                                    .border_1()
+                                    .border_color(theme::color_alpha(theme::ACCENT_AMBER, 120))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::color(theme::TEXT_PRIMARY))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::color_alpha(theme::ACCENT_AMBER, 58)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.install_release_async(target_clone.clone(), true, cx);
+                                    }))
+                                    .child("Confirm Downgrade"),
+                            )
+                            .child(
+                                div()
+                                    .id("cancel-downgrade-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .bg(theme::color(theme::BG_SURFACE))
+                                    .border_1()
+                                    .border_color(theme::color(theme::BORDER))
+                                    .text_xs()
+                                    .text_color(theme::color(theme::TEXT_SECONDARY))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::color(theme::BG_ELEVATED)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_downgrade = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let mut check_btn = div()
+            .id("check-updates-btn")
+            .px_3()
+            .py_1p5()
+            .rounded_lg()
+            .bg(theme::color_alpha(theme::ACCENT_CYAN, 26))
+            .border_1()
+            .border_color(theme::color_alpha(theme::ACCENT_CYAN, 100))
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::color(theme::TEXT_PRIMARY));
+        if !busy {
+            check_btn = check_btn
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::color_alpha(theme::ACCENT_CYAN, 45)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.check_for_updates_async(true, cx);
+                }));
+        }
+        let check_btn = check_btn.child(if matches!(self.update_status, updater::UpdateStatus::Checking) {
+            "Checking..."
+        } else {
+            "Check for updates"
+        });
+
+        let releases_box = if release_rows.is_empty() {
+            div()
+                .w_full()
+                .p_3()
+                .rounded_lg()
+                .bg(theme::color(theme::BG_SURFACE))
+                .border_1()
+                .border_color(theme::color(theme::BORDER_SUBTLE))
+                .text_xs()
+                .text_color(theme::color(theme::TEXT_MUTED))
+                .child("No releases loaded yet. Click \"Check for updates\" to list up to 10 recent GitHub versions.")
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .rounded_lg()
+                .bg(theme::color(theme::BG_SURFACE))
+                .border_1()
+                .border_color(theme::color(theme::BORDER_SUBTLE))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .children(release_rows)
+                .into_any_element()
+        };
+
+        panel(
+            "Updates & Versions",
+            Some(SharedString::from(format!("Current: v{}", updater::CURRENT_VERSION))),
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(option_row(
+                    compact,
+                    "GitHub Releases (Asitha998/NetFlash)",
+                    status_label,
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size_2()
+                                .rounded_full()
+                                .bg(theme::color(status_color)),
+                        )
+                        .child(check_btn),
+                ))
+                .child(toggle_setting_row(
+                    "set-show-prereleases",
+                    "Show test / pre-release versions",
+                    "Include GitHub pre-release builds when listing versions",
+                    self.config.show_prerelease_updates,
+                    cx,
+                    |this, cx| {
+                        let mut next = this.config.clone();
+                        next.show_prerelease_updates = !next.show_prerelease_updates;
+                        this.apply_config_change(next, cx);
+                        this.check_for_updates_async(false, cx);
+                    },
+                ))
+                .children(downgrade_confirm_el)
+                .child(releases_box),
+        )
+        .into_any_element()
+    }
+
+    fn render_remove_section(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let mut inner = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(option_row(
+                compact,
+                "Remove NetFlash from This PC",
+                "Stop the background daemon, remove startup registration, and delete NetFlash executables",
+                div()
+                    .id("expand-remove-btn")
+                    .px_3()
+                    .py_1p5()
+                    .rounded_lg()
+                    .bg(theme::color_alpha(theme::STATUS_CRIT, 26))
+                    .border_1()
+                    .border_color(theme::color_alpha(theme::STATUS_CRIT, 100))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::color(theme::TEXT_PRIMARY))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::color_alpha(theme::STATUS_CRIT, 45)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_uninstall_confirm = !this.show_uninstall_confirm;
+                        cx.notify();
+                    }))
+                    .child("Remove NetFlash..."),
+            ));
+
+        if self.show_uninstall_confirm {
+            let delete_checked = self.uninstall_delete_data;
+            let busy = self.uninstall_in_progress
+                || matches!(self.update_status, updater::UpdateStatus::Installing(_));
+
+            let mut confirm_btn = div()
+                .id("confirm-remove-btn")
+                .px_3()
+                .py_1p5()
+                .rounded_lg()
+                .bg(theme::color_alpha(theme::STATUS_CRIT, 42))
+                .border_1()
+                .border_color(theme::color_alpha(theme::STATUS_CRIT, 130))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::color(theme::TEXT_PRIMARY));
+            if !busy {
+                confirm_btn = confirm_btn
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::color_alpha(theme::STATUS_CRIT, 68)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_uninstall_async(cx);
+                    }));
+            }
+            let confirm_btn = confirm_btn.child(if self.uninstall_in_progress {
+                "Removing..."
+            } else {
+                "Confirm Remove"
+            });
+
+            inner = inner.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p_3p5()
+                    .rounded_lg()
+                    .bg(theme::color_alpha(theme::STATUS_CRIT, 16))
+                    .border_1()
+                    .border_color(theme::color_alpha(theme::STATUS_CRIT, 95))
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::color(theme::STATUS_CRIT))
+                            .child("Are you sure you want to remove NetFlash?"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::color(theme::TEXT_SECONDARY))
+                            .child("Removes Windows Run startup entry, stops the running daemon, and deletes %LOCALAPPDATA%\\NetFlash\\netflash.exe plus the current netflash.exe."),
+                    )
+                    .child(
+                        div()
+                            .id("uninstall-delete-data-toggle")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .py_1()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.uninstall_delete_data = !this.uninstall_delete_data;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .size_4()
+                                    .flex_shrink_0()
+                                    .rounded_sm()
+                                    .bg(if delete_checked {
+                                        theme::color(theme::STATUS_CRIT)
+                                    } else {
+                                        theme::color(theme::BG_SURFACE)
+                                    })
+                                    .border_1()
+                                    .border_color(if delete_checked {
+                                        theme::color(theme::STATUS_CRIT)
+                                    } else {
+                                        theme::color(theme::BORDER_HIGHLIGHT)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::color(theme::TEXT_PRIMARY))
+                                    .child(if delete_checked { "\u{2713}" } else { "" }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::color(theme::TEXT_PRIMARY))
+                                    .child("Also delete my history and settings (%APPDATA%\\NetFlash\\)"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(confirm_btn)
+                            .child(
+                                div()
+                                    .id("cancel-remove-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_lg()
+                                    .bg(theme::color(theme::BG_SURFACE))
+                                    .border_1()
+                                    .border_color(theme::color(theme::BORDER))
+                                    .text_xs()
+                                    .text_color(theme::color(theme::TEXT_SECONDARY))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::color(theme::BG_ELEVATED)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_uninstall_confirm = false;
+                                        this.uninstall_delete_data = false;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            ),
+                    ),
+            );
+        }
+
+        panel("Remove NetFlash", None, inner).into_any_element()
     }
 }
 

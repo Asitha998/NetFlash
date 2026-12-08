@@ -40,6 +40,7 @@ struct DaemonShared {
     app_accum_tx: u64,
     app_last_poll: Instant,
     app_tick_counter: u64,
+    pending_open_uninstall: bool,
 }
 
 struct WakeSignal {
@@ -87,6 +88,7 @@ struct TrayMenuHandles {
     show_ram_item: CheckMenuItem,
     show_flyout_item: CheckMenuItem,
     startup_item: CheckMenuItem,
+    remove_item: MenuItem,
     quit_item: MenuItem,
 }
 
@@ -218,6 +220,7 @@ pub fn run_daemon() {
         app_accum_tx: 0,
         app_last_poll: Instant::now(),
         app_tick_counter: 0,
+        pending_open_uninstall: false,
     }));
 
     wait_for_shell_tray_ready(Duration::from_secs(10));
@@ -284,6 +287,13 @@ pub fn run_daemon() {
                 let id = &menu_ev.id;
                 if id == handles.open_item.id() {
                     open_or_focus_dashboard(&throttle_for_tray);
+                } else if id == handles.remove_item.id() {
+                    if focus_existing_dashboard() {
+                        let mut guard = shared_for_menu.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.pending_open_uninstall = true;
+                    } else {
+                        open_or_focus_dashboard_with_args(&throttle_for_tray, &["--uninstall"]);
+                    }
                 } else if id == handles.quit_item.id() {
                     if let Some(hwnd) = *hwnd_slot_tray.lock().unwrap_or_else(|e| e.into_inner()) {
                         hwnd.post_message(WM_APP_QUIT);
@@ -450,7 +460,9 @@ pub fn run_daemon() {
                 IpcResponse::Ok
             }
             IpcRequest::GetLiveSnapshot => {
-                let guard = shared_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = shared_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                let open_uninstall_pending =
+                    core::mem::take(&mut guard.pending_open_uninstall);
                 let top_apps = if guard.config.track_app_usage {
                     guard.app_tracker.top_entries(20)
                 } else {
@@ -475,6 +487,7 @@ pub fn run_daemon() {
                     top_apps,
                     exact_app_counters: app_tracking_mode == AppTrackingMode::ExactActive,
                     app_tracking_mode,
+                    open_uninstall_pending,
                 })
             }
             IpcRequest::GetHistory { range } => {
@@ -657,6 +670,7 @@ fn create_tray_menu(cfg: &AppConfig) -> (Menu, TrayMenuHandles) {
         None,
     );
     let sep3 = PredefinedMenuItem::separator();
+    let remove_item = MenuItem::new("Remove NetFlash...", true, None);
     let quit_item = MenuItem::new("Quit", true, None);
 
     let _ = tray_menu.append_items(&[
@@ -669,6 +683,7 @@ fn create_tray_menu(cfg: &AppConfig) -> (Menu, TrayMenuHandles) {
         &sep2,
         &startup_item,
         &sep3,
+        &remove_item,
         &quit_item,
     ]);
 
@@ -679,6 +694,7 @@ fn create_tray_menu(cfg: &AppConfig) -> (Menu, TrayMenuHandles) {
         show_ram_item,
         show_flyout_item,
         startup_item,
+        remove_item,
         quit_item,
     };
     (tray_menu, handles)
@@ -735,6 +751,10 @@ fn update_daemon_flag(
 }
 
 fn open_or_focus_dashboard(throttle: &LaunchThrottle) {
+    open_or_focus_dashboard_with_args(throttle, &["--dashboard"]);
+}
+
+fn open_or_focus_dashboard_with_args(throttle: &LaunchThrottle, args: &[&str]) {
     if focus_existing_dashboard() {
         return;
     }
@@ -742,7 +762,7 @@ fn open_or_focus_dashboard(throttle: &LaunchThrottle) {
         return;
     }
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--dashboard").spawn();
+        let _ = std::process::Command::new(exe).args(args).spawn();
     }
 }
 

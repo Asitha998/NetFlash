@@ -15,9 +15,30 @@ const MAX_CRASH_LOG_BYTES: usize = 256 * 1024;
 fn main() {
     install_panic_hook();
 
-    let open_dashboard = std::env::args().any(|arg| arg == "--dashboard");
+    let mut open_dashboard = false;
+    let mut open_settings = false;
+    let mut expand_uninstall = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--dashboard" => open_dashboard = true,
+            "--settings" => {
+                open_dashboard = true;
+                open_settings = true;
+            }
+            "--uninstall" => {
+                open_dashboard = true;
+                open_settings = true;
+                expand_uninstall = true;
+            }
+            _ => {}
+        }
+    }
+
     if open_dashboard {
-        dashboard::run_dashboard();
+        dashboard::run_dashboard(dashboard::DashboardLaunchOptions {
+            open_settings,
+            expand_uninstall,
+        });
     } else {
         daemon::run_daemon();
     }

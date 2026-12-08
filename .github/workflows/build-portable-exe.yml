@@ -8,6 +8,8 @@ on:
 jobs:
   build-windows-exe:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -41,3 +43,32 @@ jobs:
           name: netflash-windows-x64
           path: target/x86_64-pc-windows-msvc/release/netflash.exe
           if-no-files-found: error
+
+      - name: Publish GitHub Release on version bump
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $cargo = Get-Content "Cargo.toml" -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to parse version from Cargo.toml"
+          }
+          $version = $Matches[1].Trim()
+          $tag = "v$version"
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "GitHub Release $tag already exists; skipping."
+            exit 0
+          }
+
+          $exePath = Resolve-Path "target/x86_64-pc-windows-msvc/release/netflash.exe"
+          $shaPath = Join-Path (Split-Path $exePath -Parent) "netflash.exe.sha256"
+          $hash = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText($shaPath, "$hash  netflash.exe`n", (New-Object System.Text.UTF8Encoding($false)))
+
+          gh release create $tag "$exePath" "$shaPath" --title "NetFlash $tag" --generate-notes --prerelease
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to publish GitHub Release $tag"
+          }

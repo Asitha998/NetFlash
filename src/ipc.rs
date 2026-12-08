@@ -63,6 +63,7 @@ pub struct LiveSnapshot {
     pub top_apps: Vec<AppUsageEntry>,
     pub exact_app_counters: bool,
     pub app_tracking_mode: AppTrackingMode,
+    pub open_uninstall_pending: bool,
 }
 
 /// Aggregated traffic and session history returned on History view queries.
