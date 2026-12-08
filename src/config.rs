@@ -90,7 +90,7 @@ impl DashboardTheme {
             Self::OledBlack => "OLED Black",
             Self::MidnightSlate => "Midnight Slate",
             Self::DaylightLight => "Daylight Light",
-            Self::PaperWarm => "Warm Paper",
+            Self::PaperWarm => "Paper Warm",
         }
     }
 }
@@ -337,180 +337,47 @@ pub fn app_history_path() -> PathBuf {
     config_dir().join("app_history.jsonl")
 }
 
-/// Returns the persistent AppData executable path (`%LOCALAPPDATA%\NetFlash\netflash.exe`).
-pub fn installed_exe_path() -> PathBuf {
-    if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
-        if !local_appdata.is_empty() {
-            return PathBuf::from(local_appdata)
-                .join("NetFlash")
-                .join("netflash.exe");
-        }
-    }
-    config_dir().join("netflash.exe")
-}
-
-/// Returns `%LOCALAPPDATA%\NetFlash\portable_origin.txt`.
-pub fn portable_origin_file_path() -> PathBuf {
-    installed_exe_path().with_file_name("portable_origin.txt")
-}
-
-/// Returns `%LOCALAPPDATA%\NetFlash\installed_version.txt`.
-pub fn installed_version_file_path() -> PathBuf {
-    installed_exe_path().with_file_name("installed_version.txt")
-}
-
-/// Returns `%LOCALAPPDATA%\NetFlash\last_update_note.txt`.
-pub fn last_update_note_file_path() -> PathBuf {
-    installed_exe_path().with_file_name("last_update_note.txt")
-}
-
-fn write_text_atomic(path: &Path, content: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_path = path.with_extension("txt.tmp");
-    {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
-}
-
-/// Records the portable source executable path when it differs from the AppData executable.
-pub fn record_portable_origin_at(
-    origin_file: &Path,
-    source_exe: &Path,
-    installed_exe: &Path,
-) -> io::Result<bool> {
-    if is_same_exe_path(source_exe, installed_exe) {
-        return Ok(false);
-    }
-    let clean = strip_verbatim_path(source_exe);
-    write_text_atomic(origin_file, clean.trim())?;
-    Ok(true)
-}
-
-/// Reads a previously recorded portable executable path if non-empty.
-pub fn load_portable_origin_at(origin_file: &Path) -> Option<PathBuf> {
-    let text = fs::read_to_string(origin_file).ok()?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(trimmed))
-    }
-}
-
-pub fn load_portable_origin() -> Option<PathBuf> {
-    load_portable_origin_at(&portable_origin_file_path())
-}
-
-pub fn clear_portable_origin_at(origin_file: &Path) {
-    let _ = fs::remove_file(origin_file);
-}
-
-pub fn write_installed_version_at(version_file: &Path, version: &str) -> io::Result<()> {
-    let clean = version.trim().trim_start_matches(['v', 'V']);
-    write_text_atomic(version_file, clean)
-}
-
-pub fn load_installed_version_at(version_file: &Path) -> Option<String> {
-    let text = fs::read_to_string(version_file).ok()?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
-    let no_v = raw.trim().trim_start_matches(['v', 'V']);
-    let base = no_v
-        .split_once(['-', '+'])
-        .map(|(head, _)| head)
-        .unwrap_or(no_v);
-    let mut parts = base.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
+/// Returns the legacy `%LOCALAPPDATA%\NetFlash\netflash.exe` path from pre-v0.1.3 versions,
+/// if `%LOCALAPPDATA%` is set.
+pub fn legacy_appdata_exe_path() -> Option<PathBuf> {
+    let local_appdata = std::env::var_os("LOCALAPPDATA")?;
+    if local_appdata.is_empty() {
         return None;
     }
-    Some((major, minor, patch))
+    Some(
+        PathBuf::from(local_appdata)
+            .join("NetFlash")
+            .join("netflash.exe"),
+    )
 }
 
-/// Returns `false` when `installed_exe` exists and `version_file` records a strictly newer
-/// version than `launching_version`, preventing stale stray copies from downgrading AppData.
-pub fn should_handoff_overwrite_installed(
-    launching_version: &str,
-    version_file: &Path,
-    installed_exe: &Path,
-) -> bool {
-    if !installed_exe.exists() {
-        return true;
-    }
-    let Some(installed_ver) = load_installed_version_at(version_file) else {
-        return true;
+/// Returns `true` when the currently running executable is located at the legacy
+/// `%LOCALAPPDATA%\NetFlash\netflash.exe` path.
+pub fn is_running_from_legacy_appdata() -> bool {
+    let Ok(cur) = std::env::current_exe() else {
+        return false;
     };
-    match (
-        parse_semver_triple(launching_version),
-        parse_semver_triple(&installed_ver),
-    ) {
-        (Some(cand), Some(inst)) => cand >= inst,
-        _ => true,
-    }
+    let Some(legacy) = legacy_appdata_exe_path() else {
+        return false;
+    };
+    is_same_exe_path(&cur, &legacy)
 }
 
-/// Copies `src` to `dst` in AppData and updates version + portable origin tracking files.
-pub fn install_to_appdata_with_metadata(
-    src: &Path,
-    dst: &Path,
-    version: &str,
-    origin_file: &Path,
-    version_file: &Path,
-) -> io::Result<()> {
-    install_to_appdata_from(src, dst)?;
-    let _ = write_installed_version_at(version_file, version);
-    let _ = record_portable_origin_at(origin_file, src, dst);
-    Ok(())
-}
-
-pub fn write_last_update_note(note: &str) {
-    let _ = write_text_atomic(&last_update_note_file_path(), note.trim());
-}
-
-pub fn take_last_update_note() -> Option<String> {
-    let path = last_update_note_file_path();
-    let text = fs::read_to_string(&path).ok()?;
-    let _ = fs::remove_file(&path);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+/// Removes leftover `.exe.old` and `.exe.new` swap files in the specified executable's folder.
+pub fn cleanup_old_exe_at(exe_path: &Path) {
+    for ext in ["exe.old", "exe.new"] {
+        let candidate = exe_path.with_extension(ext);
+        if candidate.exists() {
+            let _ = fs::remove_file(candidate);
+        }
     }
 }
 
 /// Removes leftover `.exe.old` and `.exe.new` swap files created during in-place updates
-/// across `%LOCALAPPDATA%\NetFlash\`, the running executable's directory, and any recorded portable copy.
+/// in the running executable's own directory.
 pub fn cleanup_old_exe() {
-    for base in [
-        Some(installed_exe_path()),
-        std::env::current_exe().ok(),
-        load_portable_origin(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for ext in ["exe.old", "exe.new"] {
-            let candidate = base.with_extension(ext);
-            if candidate.exists() {
-                let _ = fs::remove_file(candidate);
-            }
-        }
+    if let Ok(exe_path) = std::env::current_exe() {
+        cleanup_old_exe_at(&exe_path);
     }
 }
 
@@ -539,132 +406,131 @@ pub fn is_same_exe_path(a: &Path, b: &Path) -> bool {
     normalize_exe_path(a) == normalize_exe_path(b)
 }
 
-fn read_chunk_full(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(total)
-}
-
-/// Returns `true` if `a` and `b` both exist and have identical byte contents.
-pub fn files_identical(a: &Path, b: &Path) -> bool {
-    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
-        return false;
-    };
-    let (Ok(ma), Ok(mb)) = (fa.metadata(), fb.metadata()) else {
-        return false;
-    };
-    if ma.len() != mb.len() {
-        return false;
-    }
-
-    let mut buf_a = vec![0_u8; 64 * 1024];
-    let mut buf_b = vec![0_u8; 64 * 1024];
-    loop {
-        let Ok(na) = read_chunk_full(&mut fa, &mut buf_a) else {
-            return false;
-        };
-        let Ok(nb) = read_chunk_full(&mut fb, &mut buf_b) else {
-            return false;
-        };
-        if na != nb || buf_a[..na] != buf_b[..nb] {
-            return false;
-        }
-        if na == 0 {
-            return true;
-        }
-    }
-}
-
-/// Copies `src` to `dst` safely, rotating any existing binary to `.exe.old`.
-pub fn install_to_appdata_from(src: &Path, dst: &Path) -> io::Result<()> {
-    if is_same_exe_path(src, dst) || files_identical(src, dst) {
-        return Ok(());
-    }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let new_tmp = dst.with_extension("exe.new");
-    let old_tmp = dst.with_extension("exe.old");
-    let _ = fs::remove_file(&new_tmp);
-    let _ = fs::remove_file(&old_tmp);
-
-    fs::copy(src, &new_tmp)?;
-    if dst.exists() {
-        if let Err(err) = fs::rename(dst, &old_tmp) {
-            let _ = fs::remove_file(&new_tmp);
-            return Err(err);
-        }
-    }
-    if let Err(err) = fs::rename(&new_tmp, dst) {
-        if old_tmp.exists() && !dst.exists() {
-            let _ = fs::rename(&old_tmp, dst);
-        }
-        let _ = fs::remove_file(&new_tmp);
-        return Err(err);
-    }
-    let _ = fs::remove_file(&old_tmp);
-    Ok(())
-}
-
 /// Formats an executable path into a clean quoted command line for Windows Run entries.
 pub fn format_startup_command(exe_path: &Path) -> String {
     let normalized = strip_verbatim_path(exe_path);
     format!("\"{normalized}\"")
 }
 
-/// Registers or removes NetFlash from the current user's Windows sign-in Run key.
+/// Abstraction over `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\NetFlash` so startup
+/// sync, self-healing, and migration can be tested without touching the host registry.
+pub trait StartupRegistry {
+    fn read_run_value(&self) -> io::Result<Option<String>>;
+    fn write_run_value(&mut self, command: &str) -> io::Result<()>;
+    fn delete_run_value(&mut self) -> io::Result<()>;
+}
+
 #[cfg(windows)]
-pub fn sync_windows_startup(enabled: bool) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegCloseKey, RegCreateKeyExW,
-        RegDeleteValueW, RegSetValueExW,
-    };
+struct WindowsStartupRegistry;
 
-    const SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0";
-    const VALUE_NAME: &str = "NetFlash\0";
-    const ERROR_FILE_NOT_FOUND_CODE: u32 = 2;
+#[cfg(windows)]
+impl StartupRegistry for WindowsStartupRegistry {
+    fn read_run_value(&self) -> io::Result<Option<String>> {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        };
 
-    let subkey_w: Vec<u16> = SUBKEY.encode_utf16().collect();
-    let val_name_w: Vec<u16> = VALUE_NAME.encode_utf16().collect();
-    let mut hkey: HKEY = core::ptr::null_mut();
+        const ERROR_FILE_NOT_FOUND_CODE: u32 = 2;
+        let subkey_w: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+            .encode_utf16()
+            .collect();
+        let val_name_w: Vec<u16> = "NetFlash\0".encode_utf16().collect();
+        let mut hkey: HKEY = core::ptr::null_mut();
 
-    let status = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            0,
-            core::ptr::null_mut(),
-            0,
-            KEY_WRITE,
-            core::ptr::null(),
-            &mut hkey,
-            core::ptr::null_mut(),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status as i32));
+        let open_status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if open_status == ERROR_FILE_NOT_FOUND_CODE {
+            return Ok(None);
+        }
+        if open_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(open_status as i32));
+        }
+
+        let mut value_type: u32 = 0;
+        let mut data_size: u32 = 0;
+        let size_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_name_w.as_ptr(),
+                core::ptr::null(),
+                &mut value_type,
+                core::ptr::null_mut(),
+                &mut data_size,
+            )
+        };
+        if size_status == ERROR_FILE_NOT_FOUND_CODE {
+            unsafe { RegCloseKey(hkey) };
+            return Ok(None);
+        }
+        if size_status != ERROR_SUCCESS {
+            unsafe { RegCloseKey(hkey) };
+            return Err(io::Error::from_raw_os_error(size_status as i32));
+        }
+        if data_size == 0 || value_type != REG_SZ {
+            unsafe { RegCloseKey(hkey) };
+            return Ok(None);
+        }
+
+        let mut buf: Vec<u16> = vec![0_u16; (data_size as usize).div_ceil(2)];
+        let mut actual_size = (buf.len() * core::mem::size_of::<u16>()) as u32;
+        let read_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_name_w.as_ptr(),
+                core::ptr::null(),
+                &mut value_type,
+                buf.as_mut_ptr().cast(),
+                &mut actual_size,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+
+        if read_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(read_status as i32));
+        }
+        let unit_len = (actual_size as usize / 2).min(buf.len());
+        let decoded = String::from_utf16_lossy(&buf[..unit_len]);
+        Ok(Some(decoded.trim_end_matches('\0').to_string()))
     }
 
-    let result = if enabled {
-        let current_exe = std::env::current_exe()?;
-        let target_exe = installed_exe_path();
-        install_to_appdata_with_metadata(
-            &current_exe,
-            &target_exe,
-            env!("CARGO_PKG_VERSION"),
-            &portable_origin_file_path(),
-            &installed_version_file_path(),
-        )?;
-        let command = format_startup_command(&target_exe);
+    fn write_run_value(&mut self, command: &str) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+            RegSetValueExW,
+        };
+
+        let subkey_w: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+            .encode_utf16()
+            .collect();
+        let val_name_w: Vec<u16> = "NetFlash\0".encode_utf16().collect();
+        let mut hkey: HKEY = core::ptr::null_mut();
+
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                core::ptr::null_mut(),
+                0,
+                KEY_WRITE,
+                core::ptr::null(),
+                &mut hkey,
+                core::ptr::null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+
         let mut wide: Vec<u16> = command.encode_utf16().collect();
         wide.push(0);
         let byte_len = (wide.len() * core::mem::size_of::<u16>()) as u32;
@@ -678,53 +544,79 @@ pub fn sync_windows_startup(enabled: bool) -> io::Result<()> {
                 byte_len,
             )
         };
+        unsafe { RegCloseKey(hkey) };
+
         if set_status == ERROR_SUCCESS {
-            clear_startup_approved_flag(&val_name_w);
             Ok(())
         } else {
             Err(io::Error::from_raw_os_error(set_status as i32))
         }
-    } else {
+    }
+
+    fn delete_run_value(&mut self) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_WRITE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+        };
+
+        const ERROR_FILE_NOT_FOUND_CODE: u32 = 2;
+        let subkey_w: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+            .encode_utf16()
+            .collect();
+        let val_name_w: Vec<u16> = "NetFlash\0".encode_utf16().collect();
+        let mut hkey: HKEY = core::ptr::null_mut();
+
+        let open_status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_WRITE,
+                &mut hkey,
+            )
+        };
+        if open_status == ERROR_FILE_NOT_FOUND_CODE {
+            return Ok(());
+        }
+        if open_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(open_status as i32));
+        }
+
         let del_status = unsafe { RegDeleteValueW(hkey, val_name_w.as_ptr()) };
+        unsafe { RegCloseKey(hkey) };
+
         if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND_CODE {
             Ok(())
         } else {
             Err(io::Error::from_raw_os_error(del_status as i32))
         }
-    };
-
-    unsafe {
-        RegCloseKey(hkey);
     }
-    result
 }
 
-#[cfg(windows)]
-fn clear_startup_approved_flag(val_name_w: &[u16]) {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_WRITE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
-    };
+/// Registers or removes the current running executable in the user's Windows Run key
+/// without touching `StartupApproved`.
+pub fn sync_windows_startup_with(
+    enabled: bool,
+    current_exe: &Path,
+    reg: &mut dyn StartupRegistry,
+) -> io::Result<()> {
+    if enabled {
+        let command = format_startup_command(current_exe);
+        reg.write_run_value(&command)
+    } else {
+        reg.delete_run_value()
+    }
+}
 
-    let subkey_w: Vec<u16> =
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\0"
-            .encode_utf16()
-            .collect();
-    let mut approved_hkey: HKEY = core::ptr::null_mut();
-    let open_status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            0,
-            KEY_WRITE,
-            &mut approved_hkey,
-        )
-    };
-    if open_status == ERROR_SUCCESS {
-        unsafe {
-            RegDeleteValueW(approved_hkey, val_name_w.as_ptr());
-            RegCloseKey(approved_hkey);
-        }
+/// Registers or removes NetFlash from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+#[cfg(windows)]
+pub fn sync_windows_startup(enabled: bool) -> io::Result<()> {
+    let mut reg = WindowsStartupRegistry;
+    if enabled {
+        let current_exe = std::env::current_exe()?;
+        sync_windows_startup_with(true, &current_exe, &mut reg)
+    } else {
+        reg.delete_run_value()
     }
 }
 
@@ -733,50 +625,135 @@ pub fn sync_windows_startup(_enabled: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Checks whether the `NetFlash` Run registry entry is currently present for this user.
+/// If `launch_at_startup` is `true`, verifies the Run value points to `current_exe` using one
+/// registry read and at most one write, leaving it untouched when `false`.
+pub fn self_heal_startup_entry_with(
+    launch_at_startup: bool,
+    current_exe: &Path,
+    reg: &mut dyn StartupRegistry,
+) -> io::Result<bool> {
+    if !launch_at_startup {
+        return Ok(false);
+    }
+    let expected = format_startup_command(current_exe);
+    let existing = reg.read_run_value()?;
+    let matches = existing.as_deref().is_some_and(|val| {
+        if cfg!(windows) {
+            val.eq_ignore_ascii_case(&expected)
+        } else {
+            val == expected
+        }
+    });
+    if matches {
+        return Ok(false);
+    }
+    reg.write_run_value(&expected)?;
+    Ok(true)
+}
+
+#[cfg(windows)]
+pub fn self_heal_startup_entry(launch_at_startup: bool) -> io::Result<bool> {
+    if !launch_at_startup {
+        return Ok(false);
+    }
+    let current_exe = std::env::current_exe()?;
+    let mut reg = WindowsStartupRegistry;
+    self_heal_startup_entry_with(true, &current_exe, &mut reg)
+}
+
+#[cfg(not(windows))]
+pub fn self_heal_startup_entry(_launch_at_startup: bool) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Outcome of the one-time cleanup/migration from pre-v0.1.3 `%LOCALAPPDATA%\NetFlash` copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyAppDataState {
+    Clean,
+    CleanedLeftover,
+    RunningFromLegacyAppData,
+}
+
+const LEGACY_HELPER_FILES: [&str; 5] = [
+    "netflash.exe.old",
+    "netflash.exe.new",
+    "portable_origin.txt",
+    "installed_version.txt",
+    "last_update_note.txt",
+];
+
+/// Deletes a leftover pre-v0.1.3 AppData copy when running from a user-chosen folder,
+/// or reports `RunningFromLegacyAppData` without deleting the running binary.
+pub fn migrate_legacy_appdata_with(
+    current_exe: &Path,
+    legacy_exe: &Path,
+    launch_at_startup: bool,
+    reg: &mut dyn StartupRegistry,
+) -> LegacyAppDataState {
+    if is_same_exe_path(current_exe, legacy_exe) {
+        return LegacyAppDataState::RunningFromLegacyAppData;
+    }
+    let Some(legacy_dir) = legacy_exe.parent() else {
+        return LegacyAppDataState::Clean;
+    };
+    let has_leftover = legacy_exe.exists()
+        || LEGACY_HELPER_FILES
+            .iter()
+            .any(|name| legacy_dir.join(name).exists());
+    if !has_leftover {
+        return LegacyAppDataState::Clean;
+    }
+
+    let _ = fs::remove_file(legacy_exe);
+    for name in LEGACY_HELPER_FILES {
+        let _ = fs::remove_file(legacy_dir.join(name));
+    }
+    let _ = fs::remove_dir(legacy_dir);
+
+    if launch_at_startup {
+        let _ = self_heal_startup_entry_with(true, current_exe, reg);
+    }
+    LegacyAppDataState::CleanedLeftover
+}
+
+/// Runs one-time migration from `%LOCALAPPDATA%\NetFlash\netflash.exe` when applicable.
+pub fn migrate_legacy_appdata(launch_at_startup: bool) -> LegacyAppDataState {
+    let (Ok(current_exe), Some(legacy_exe)) = (std::env::current_exe(), legacy_appdata_exe_path())
+    else {
+        return LegacyAppDataState::Clean;
+    };
+    #[cfg(windows)]
+    {
+        let mut reg = WindowsStartupRegistry;
+        migrate_legacy_appdata_with(&current_exe, &legacy_exe, launch_at_startup, &mut reg)
+    }
+    #[cfg(not(windows))]
+    {
+        struct NoopReg;
+        impl StartupRegistry for NoopReg {
+            fn read_run_value(&self) -> io::Result<Option<String>> {
+                Ok(None)
+            }
+            fn write_run_value(&mut self, _: &str) -> io::Result<()> {
+                Ok(())
+            }
+            fn delete_run_value(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut reg = NoopReg;
+        migrate_legacy_appdata_with(&current_exe, &legacy_exe, launch_at_startup, &mut reg)
+    }
+}
+
 #[allow(dead_code)]
 #[cfg(windows)]
 pub fn is_windows_startup_enabled() -> bool {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-    };
-
-    let subkey_w: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
-        .encode_utf16()
-        .collect();
-    let val_name_w: Vec<u16> = "NetFlash\0".encode_utf16().collect();
-    let mut hkey: HKEY = core::ptr::null_mut();
-
-    let open_status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-    };
-    if open_status != ERROR_SUCCESS {
-        return false;
-    }
-
-    let mut value_type: u32 = 0;
-    let mut data_size: u32 = 0;
-    let query_status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            val_name_w.as_ptr(),
-            core::ptr::null(),
-            &mut value_type,
-            core::ptr::null_mut(),
-            &mut data_size,
-        )
-    };
-    unsafe {
-        RegCloseKey(hkey);
-    }
-    query_status == ERROR_SUCCESS && data_size > 0
+    WindowsStartupRegistry
+        .read_run_value()
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 #[allow(dead_code)]
@@ -904,85 +881,181 @@ mod tests {
         assert_eq!(unc, r#""\\server\share\netflash.exe""#);
     }
 
-    #[test]
-    fn appdata_install_copies_skips_identical_and_updates_when_changed() {
-        let dir = std::env::temp_dir().join(format!("netflash_install_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
+    struct MockStartupRegistry {
+        run_value: Option<String>,
+        startup_approved_value: Option<Vec<u8>>,
+        reads: usize,
+        writes: usize,
+        deletes: usize,
+    }
 
-        let src_v1 = dir.join("downloads_v1.exe");
-        let src_v2 = dir.join("downloads_v2.exe");
-        let dst = dir.join("installed").join("netflash.exe");
+    impl MockStartupRegistry {
+        fn new(initial: Option<&str>, approved: Option<Vec<u8>>) -> Self {
+            Self {
+                run_value: initial.map(ToString::to_string),
+                startup_approved_value: approved,
+                reads: 0,
+                writes: 0,
+                deletes: 0,
+            }
+        }
+    }
 
-        fs::write(&src_v1, b"binary-v1-payload").expect("write v1");
-        fs::write(&src_v2, b"binary-v2-updated-payload").expect("write v2");
+    impl StartupRegistry for MockStartupRegistry {
+        fn read_run_value(&self) -> io::Result<Option<String>> {
+            Ok(self.run_value.clone())
+        }
 
-        // Initial install
-        install_to_appdata_from(&src_v1, &dst).expect("install v1");
-        assert!(files_identical(&src_v1, &dst));
+        fn write_run_value(&mut self, command: &str) -> io::Result<()> {
+            self.writes += 1;
+            self.run_value = Some(command.to_string());
+            Ok(())
+        }
 
-        // Identical source is a no-op
-        install_to_appdata_from(&src_v1, &dst).expect("skip unchanged");
-        assert_eq!(fs::read(&dst).expect("read dst"), b"binary-v1-payload");
+        fn delete_run_value(&mut self) -> io::Result<()> {
+            self.deletes += 1;
+            self.run_value = None;
+            Ok(())
+        }
+    }
 
-        // Newer binary updates dst atomically and cleans up temp files
-        install_to_appdata_from(&src_v2, &dst).expect("update v2");
-        assert!(files_identical(&src_v2, &dst));
-        assert!(!dst.with_extension("exe.new").exists());
-        assert!(!dst.with_extension("exe.old").exists());
+    struct CountingStartupRegistry {
+        inner: std::cell::RefCell<MockStartupRegistry>,
+    }
 
-        // Path equivalence normalizes verbatim prefix and slashes
-        assert!(is_same_exe_path(
-            Path::new(r"\\?\C:/Users/Alice/AppData/Local/NetFlash/netflash.exe"),
-            Path::new(r"C:\Users\Alice\AppData\Local\NetFlash\netflash.exe"),
-        ));
+    impl CountingStartupRegistry {
+        fn new(initial: Option<&str>, approved: Option<Vec<u8>>) -> Self {
+            Self {
+                inner: std::cell::RefCell::new(MockStartupRegistry::new(initial, approved)),
+            }
+        }
+    }
 
-        let _ = fs::remove_dir_all(&dir);
+    impl StartupRegistry for CountingStartupRegistry {
+        fn read_run_value(&self) -> io::Result<Option<String>> {
+            let mut inner = self.inner.borrow_mut();
+            inner.reads += 1;
+            Ok(inner.run_value.clone())
+        }
+
+        fn write_run_value(&mut self, command: &str) -> io::Result<()> {
+            self.inner.get_mut().write_run_value(command)
+        }
+
+        fn delete_run_value(&mut self) -> io::Result<()> {
+            self.inner.get_mut().delete_run_value()
+        }
     }
 
     #[test]
-    fn portable_origin_records_only_when_different_from_appdata() {
-        let dir = std::env::temp_dir().join(format!("netflash_origin_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
+    fn startup_self_heal_rewrites_moved_exe_and_skips_when_unchanged() {
+        let moved_exe = Path::new(r"\\?\D:\Apps\NetFlash\netflash.exe");
+        let old_cmd = r#""C:\Users\Alice\Downloads\netflash.exe""#;
+        let mut reg = CountingStartupRegistry::new(Some(old_cmd), Some(vec![3, 0, 0, 0]));
 
-        let origin_file = dir.join("portable_origin.txt");
-        let appdata_exe = dir.join("Local").join("netflash.exe");
-        let docs_exe = dir.join("Documents").join("netflash.exe");
+        // Moved path triggers 1 read and 1 write.
+        assert!(self_heal_startup_entry_with(true, moved_exe, &mut reg).unwrap());
+        {
+            let state = reg.inner.borrow();
+            assert_eq!(state.reads, 1);
+            assert_eq!(state.writes, 1);
+            assert_eq!(
+                state.run_value.as_deref(),
+                Some(r#""D:\Apps\NetFlash\netflash.exe""#)
+            );
+            assert_eq!(state.startup_approved_value, Some(vec![3, 0, 0, 0]));
+        }
 
-        // Same path as AppData must not create or overwrite portable_origin.txt.
-        assert!(!record_portable_origin_at(&origin_file, &appdata_exe, &appdata_exe).unwrap());
-        assert_eq!(load_portable_origin_at(&origin_file), None);
-
-        // External portable path must be recorded cleanly without verbatim prefix.
-        assert!(record_portable_origin_at(&origin_file, &docs_exe, &appdata_exe).unwrap());
-        assert_eq!(load_portable_origin_at(&origin_file), Some(docs_exe.clone()));
-
-        // Re-running from AppData itself preserves the previously recorded portable origin.
-        assert!(!record_portable_origin_at(&origin_file, &appdata_exe, &appdata_exe).unwrap());
-        assert_eq!(load_portable_origin_at(&origin_file), Some(docs_exe));
-
-        let _ = fs::remove_dir_all(&dir);
+        // Unchanged path does 1 read and 0 writes.
+        assert!(!self_heal_startup_entry_with(true, moved_exe, &mut reg).unwrap());
+        let state = reg.inner.borrow();
+        assert_eq!(state.reads, 2);
+        assert_eq!(state.writes, 1);
     }
 
     #[test]
-    fn handoff_refuses_older_version_overwrite_but_allows_newer_or_missing() {
-        let dir = std::env::temp_dir().join(format!("netflash_handoff_ver_test_{}", std::process::id()));
+    fn startup_self_heal_does_nothing_when_disabled() {
+        let exe = Path::new(r"D:\Apps\NetFlash\netflash.exe");
+        let mut reg = CountingStartupRegistry::new(None, Some(vec![3, 0, 0, 0]));
+
+        assert!(!self_heal_startup_entry_with(false, exe, &mut reg).unwrap());
+        let state = reg.inner.borrow();
+        assert_eq!(state.reads, 0);
+        assert_eq!(state.writes, 0);
+        assert_eq!(state.run_value, None);
+    }
+
+    #[test]
+    fn startup_sync_uses_running_exe_and_leaves_startup_approved_untouched() {
+        let exe = Path::new(r"D:\Portable Tools\netflash.exe");
+        let approved = vec![3, 0, 0, 0, 1, 2, 3, 4];
+        let mut reg = CountingStartupRegistry::new(None, Some(approved.clone()));
+
+        sync_windows_startup_with(true, exe, &mut reg).expect("enable startup");
+        assert_eq!(
+            reg.inner.borrow().run_value.as_deref(),
+            Some(r#""D:\Portable Tools\netflash.exe""#)
+        );
+        assert_eq!(reg.inner.borrow().startup_approved_value, Some(approved.clone()));
+
+        sync_windows_startup_with(false, exe, &mut reg).expect("disable startup");
+        assert_eq!(reg.inner.borrow().run_value, None);
+        assert_eq!(reg.inner.borrow().deletes, 1);
+        assert_eq!(reg.inner.borrow().startup_approved_value, Some(approved));
+    }
+
+    #[test]
+    fn legacy_appdata_migration_cleans_leftover_and_preserves_running_copy() {
+        let dir = std::env::temp_dir().join(format!("netflash_migrate_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
+        let legacy_dir = dir.join("LocalAppData").join("NetFlash");
+        let tools_dir = dir.join("Tools");
+        fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+        fs::create_dir_all(&tools_dir).expect("create tools dir");
 
-        let ver_file = dir.join("installed_version.txt");
-        let installed_exe = dir.join("netflash.exe");
-        fs::write(&installed_exe, b"existing-binary").expect("write installed exe");
+        let legacy_exe = legacy_dir.join("netflash.exe");
+        let legacy_old = legacy_dir.join("netflash.exe.old");
+        let legacy_origin = legacy_dir.join("portable_origin.txt");
+        let legacy_ver = legacy_dir.join("installed_version.txt");
+        let legacy_note = legacy_dir.join("last_update_note.txt");
+        let running_exe = tools_dir.join("netflash.exe");
 
-        // Missing version file allows handoff.
-        assert!(should_handoff_overwrite_installed("0.1.1", &ver_file, &installed_exe));
+        fs::write(&legacy_exe, b"old-appdata-exe").unwrap();
+        fs::write(&legacy_old, b"old-swap").unwrap();
+        fs::write(&legacy_origin, "D:\\Tools\\netflash.exe").unwrap();
+        fs::write(&legacy_ver, "0.1.2").unwrap();
+        fs::write(&legacy_note, "Updated").unwrap();
+        fs::write(&running_exe, b"current-portable-exe").unwrap();
 
-        // Recorded 0.2.0 blocks older 0.1.1 stray copy, allows equal 0.2.0 or newer 0.2.1.
-        write_installed_version_at(&ver_file, "0.2.0").expect("write version");
-        assert!(!should_handoff_overwrite_installed("0.1.1", &ver_file, &installed_exe));
-        assert!(should_handoff_overwrite_installed("0.2.0", &ver_file, &installed_exe));
-        assert!(should_handoff_overwrite_installed("0.2.1", &ver_file, &installed_exe));
+        let mut reg = CountingStartupRegistry::new(
+            Some(&format_startup_command(&legacy_exe)),
+            None,
+        );
+
+        // If running from legacy AppData itself, do not delete anything.
+        let same_state = migrate_legacy_appdata_with(&legacy_exe, &legacy_exe, true, &mut reg);
+        assert_eq!(same_state, LegacyAppDataState::RunningFromLegacyAppData);
+        assert!(legacy_exe.exists());
+
+        // When running from Tools, clean leftover AppData files and rewrite Run entry.
+        let cleaned = migrate_legacy_appdata_with(&running_exe, &legacy_exe, true, &mut reg);
+        assert_eq!(cleaned, LegacyAppDataState::CleanedLeftover);
+        assert!(!legacy_exe.exists());
+        assert!(!legacy_old.exists());
+        assert!(!legacy_origin.exists());
+        assert!(!legacy_ver.exists());
+        assert!(!legacy_note.exists());
+        assert!(running_exe.exists());
+        assert_eq!(
+            reg.inner.borrow().run_value.as_deref(),
+            Some(format_startup_command(&running_exe).as_str())
+        );
+
+        // Second run sees clean state.
+        assert_eq!(
+            migrate_legacy_appdata_with(&running_exe, &legacy_exe, true, &mut reg),
+            LegacyAppDataState::Clean
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    App, Application, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, ScrollHandle,
+    SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px,
+    size,
 };
 
 use crate::app_tracker::{self, AppTrackingMode, PersistentAppHistory};
@@ -52,8 +53,10 @@ pub struct NetFlashDashboard {
     pub(super) update_status: updater::UpdateStatus,
     pub(super) releases: Vec<updater::ReleaseInfo>,
     pub(super) pending_downgrade: Option<updater::ReleaseInfo>,
-    pub(super) last_update_note: Option<String>,
-    pub(super) portable_origin: Option<PathBuf>,
+    pub(super) hovered_history_bar: Option<usize>,
+    pub(super) settings_scroll: ScrollHandle,
+    pub(super) running_from_legacy_appdata: bool,
+    pub(super) legacy_appdata_note_dismissed: bool,
     pub(super) show_uninstall_confirm: bool,
     pub(super) uninstall_delete_data: bool,
     pub(super) uninstall_in_progress: bool,
@@ -110,8 +113,7 @@ impl NetFlashDashboard {
             _ => Some(build_standalone_history(&fallback, HistoryRange::LastHour)),
         };
 
-        let last_update_note = config::take_last_update_note();
-        let portable_origin = config::load_portable_origin().filter(|p| p.exists());
+        let running_from_legacy_appdata = config::is_running_from_legacy_appdata();
 
         let fallback_collector = Arc::new(Mutex::new(fallback));
         let mut view = Self {
@@ -127,8 +129,10 @@ impl NetFlashDashboard {
             update_status: updater::UpdateStatus::Idle,
             releases: Vec::new(),
             pending_downgrade: None,
-            last_update_note,
-            portable_origin,
+            hovered_history_bar: None,
+            settings_scroll: ScrollHandle::new(),
+            running_from_legacy_appdata,
+            legacy_appdata_note_dismissed: false,
             show_uninstall_confirm: open_uninstall,
             uninstall_delete_data: false,
             uninstall_in_progress: false,
@@ -150,13 +154,10 @@ impl NetFlashDashboard {
             return;
         }
 
-        if manual {
-            self.last_update_note = None;
-            if self.config.suppressed_update_version.is_some() {
-                let mut next = self.config.clone();
-                next.suppressed_update_version = None;
-                self.apply_config_change(next, cx);
-            }
+        if manual && self.config.suppressed_update_version.is_some() {
+            let mut next = self.config.clone();
+            next.suppressed_update_version = None;
+            self.apply_config_change(next, cx);
         }
 
         let include_prereleases = self.config.show_prerelease_updates;
@@ -224,17 +225,15 @@ impl NetFlashDashboard {
                 .spawn(async move { updater::download_and_install_release(&release, is_downgrade) })
                 .await;
 
-            let _ = this.update(cx, |view, cx| {
-                match outcome {
-                    Ok((exe_path, _summary)) => {
-                        let _ = std::process::Command::new(exe_path).spawn();
-                        cx.quit();
-                    }
-                    Err(err) => {
-                        view.update_status = updater::UpdateStatus::Error(err.clone());
-                        view.status_message = Some((err.into(), false));
-                        cx.notify();
-                    }
+            let _ = this.update(cx, |view, cx| match outcome {
+                Ok(exe_path) => {
+                    let _ = std::process::Command::new(exe_path).spawn();
+                    cx.quit();
+                }
+                Err(err) => {
+                    view.update_status = updater::UpdateStatus::Error(err.clone());
+                    view.status_message = Some((err.into(), false));
+                    cx.notify();
                 }
             });
         })
@@ -257,35 +256,22 @@ impl NetFlashDashboard {
                 .spawn(async move { updater::perform_uninstall(delete_data) })
                 .await;
 
-            let warning = this
-                .update(cx, |view, cx| match outcome {
-                    Ok(None) => {
-                        cx.quit();
-                        None
-                    }
-                    Ok(Some(warn)) => {
-                        view.uninstall_in_progress = false;
-                        view.show_uninstall_confirm = false;
-                        view.status_message = Some((warn.clone().into(), false));
-                        cx.notify();
-                        Some(warn)
-                    }
-                    Err(err) => {
-                        view.uninstall_in_progress = false;
-                        view.status_message = Some((err.into(), false));
-                        cx.notify();
-                        None
-                    }
-                })
-                .ok()
-                .flatten();
-
-            if warning.is_some() {
-                cx.background_executor()
-                    .timer(Duration::from_millis(2500))
-                    .await;
-                let _ = cx.update(|app| app.quit());
-            }
+            let _ = this.update(cx, |view, cx| match outcome {
+                Ok(None) => {
+                    cx.quit();
+                }
+                Ok(Some(manual_msg)) => {
+                    view.uninstall_in_progress = false;
+                    view.show_uninstall_confirm = false;
+                    view.status_message = Some((manual_msg.into(), false));
+                    cx.notify();
+                }
+                Err(err) => {
+                    view.uninstall_in_progress = false;
+                    view.status_message = Some((err.into(), false));
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -431,6 +417,7 @@ impl NetFlashDashboard {
 
     pub(super) fn switch_tab(&mut self, tab: DashboardTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
+        self.hovered_history_bar = None;
         if tab == DashboardTab::History {
             self.fetch_history_async(cx);
         }
@@ -440,6 +427,7 @@ impl NetFlashDashboard {
 
     pub(super) fn set_history_range(&mut self, range: HistoryRange, cx: &mut Context<Self>) {
         self.history_range = range;
+        self.hovered_history_bar = None;
         self.fetch_history_async(cx);
         cx.notify();
     }
@@ -742,6 +730,7 @@ impl Render for NetFlashDashboard {
             .flex()
             .flex_row()
             .size_full()
+            .font_family("Segoe UI Variable")
             .bg(theme::color(theme::BG_BASE))
             .text_color(theme::color(theme::TEXT_PRIMARY))
             .overflow_hidden()

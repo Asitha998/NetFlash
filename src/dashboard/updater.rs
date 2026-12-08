@@ -504,70 +504,12 @@ pub fn swap_executable_files(current_exe: &Path, new_exe: &Path) -> Result<(), S
     Ok(())
 }
 
-fn folder_display_name(path: &Path) -> String {
-    path.parent()
-        .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "portable folder".to_string())
-}
-
-/// Swaps `verified_new_exe` into `current_exe`, records `new_version` when updating AppData,
-/// and also replaces any recorded portable exe (never failing the install if the portable
-/// copy is missing, locked, or read-only). Returns the user-facing summary message.
-pub fn install_verified_binary_with_portable(
-    current_exe: &Path,
-    verified_new_exe: &Path,
-    installed_exe: &Path,
-    new_version: &str,
-    origin_file: &Path,
-    version_file: &Path,
-) -> Result<String, String> {
-    swap_executable_files(current_exe, verified_new_exe)?;
-
-    if !config::is_same_exe_path(current_exe, installed_exe) {
-        let folder = folder_display_name(current_exe);
-        return Ok(format!("Updated the portable copy in {folder}."));
-    }
-
-    let _ = config::write_installed_version_at(version_file, new_version);
-
-    let Some(portable_exe) = config::load_portable_origin_at(origin_file) else {
-        return Ok("Updated the installed copy.".to_string());
-    };
-    if config::is_same_exe_path(&portable_exe, current_exe) {
-        config::clear_portable_origin_at(origin_file);
-        return Ok("Updated the installed copy.".to_string());
-    }
-    if !portable_exe.exists() {
-        config::clear_portable_origin_at(origin_file);
-        return Ok("Updated the installed copy.".to_string());
-    }
-
-    let folder = folder_display_name(&portable_exe);
-    let portable_new = portable_exe.with_extension("exe.new");
-    let _ = fs::remove_file(&portable_new);
-
-    if fs::copy(current_exe, &portable_new).is_ok()
-        && swap_executable_files(&portable_exe, &portable_new).is_ok()
-    {
-        Ok(format!(
-            "Updated the installed copy and the portable copy in {folder}."
-        ))
-    } else {
-        let _ = fs::remove_file(&portable_new);
-        Ok(format!(
-            "Updated the installed copy. Could not update the copy in {folder}."
-        ))
-    }
-}
-
-/// Downloads a verified release, stops the running daemon, swaps binaries in place (both AppData
-/// and any recorded portable copy), and returns `(exe_to_relaunch, update_summary)`.
+/// Downloads a verified release, stops the running daemon, swaps the running binary in
+/// place, and returns the path to relaunch.
 pub fn download_and_install_release(
     release: &ReleaseInfo,
     is_downgrade: bool,
-) -> Result<(PathBuf, String), String> {
+) -> Result<PathBuf, String> {
     let exe_url = release
         .exe_url
         .as_deref()
@@ -622,25 +564,11 @@ pub fn download_and_install_release(
     }
 
     let _ = ipc::send_request(&IpcRequest::QuitDaemon);
-    let installed_exe = config::installed_exe_path();
-    let origin_file = config::portable_origin_file_path();
-    let version_file = config::installed_version_file_path();
-    let version_str = format!(
-        "{}.{}.{}",
-        release.version.major, release.version.minor, release.version.patch
-    );
 
     let mut last_err = None;
     for attempt in 0..20 {
-        match install_verified_binary_with_portable(
-            &current_exe,
-            &new_exe,
-            &installed_exe,
-            &version_str,
-            &origin_file,
-            &version_file,
-        ) {
-            Ok(summary) => {
+        match swap_executable_files(&current_exe, &new_exe) {
+            Ok(()) => {
                 let mut cfg = AppConfig::load();
                 let next_suppressed = if is_downgrade {
                     Some(release.tag_name.clone())
@@ -651,8 +579,7 @@ pub fn download_and_install_release(
                     cfg.suppressed_update_version = next_suppressed;
                     let _ = cfg.save();
                 }
-                config::write_last_update_note(&summary);
-                return Ok((current_exe, summary));
+                return Ok(current_exe);
             }
             Err(err) => {
                 last_err = Some(err);
@@ -679,54 +606,38 @@ fn validate_safe_cmd_path(path: &Path) -> Result<String, String> {
     Ok(cleaned)
 }
 
-/// Removes startup registration, stops the daemon, cleans AppData/LocalAppData and any
-/// recorded portable copy according to `delete_user_data`, and schedules delayed self-deletion
-/// of the running executable. Returns an optional 1-line warning if the external portable copy
-/// could not be removed.
+/// Removes startup registration, stops the daemon, optionally deletes `%APPDATA%\NetFlash`,
+/// cleans any leftover pre-v0.1.3 AppData binary, and schedules delayed self-deletion of the
+/// running executable. Returns an optional manual-cleanup message if the executable folder is
+/// write-protected.
 pub fn perform_uninstall(delete_user_data: bool) -> Result<Option<String>, String> {
     let _ = config::sync_windows_startup(false);
     let _ = ipc::send_request(&IpcRequest::QuitDaemon);
+    std::thread::sleep(Duration::from_millis(400));
 
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Cannot resolve current executable: {e}"))?;
-    let installed_exe = config::installed_exe_path();
-    let portable_exe = config::load_portable_origin();
-    let running_from_installed = config::is_same_exe_path(&current_exe, &installed_exe);
+    let legacy_appdata = config::legacy_appdata_exe_path();
+    let running_from_legacy_appdata = legacy_appdata
+        .as_ref()
+        .is_some_and(|p| config::is_same_exe_path(&current_exe, p));
 
-    let _ = fs::remove_file(config::portable_origin_file_path());
-    let _ = fs::remove_file(config::installed_version_file_path());
-    let _ = fs::remove_file(config::last_update_note_file_path());
-
-    let mut portable_warning: Option<String> = None;
-    if let Some(ref portable) = portable_exe {
-        if !config::is_same_exe_path(portable, &current_exe)
-            && !config::is_same_exe_path(portable, &installed_exe)
-        {
-            let _ = fs::remove_file(portable.with_extension("exe.old"));
-            let _ = fs::remove_file(portable.with_extension("exe.new"));
-            if portable.exists() && fs::remove_file(portable).is_err() {
-                let folder = folder_display_name(portable);
-                portable_warning = Some(format!(
-                    "Removed NetFlash, but could not delete the portable copy in {folder}."
-                ));
+    if let Some(ref legacy_exe) = legacy_appdata {
+        if !running_from_legacy_appdata {
+            let _ = fs::remove_file(legacy_exe);
+            if let Some(legacy_dir) = legacy_exe.parent() {
+                for name in [
+                    "netflash.exe.old",
+                    "netflash.exe.new",
+                    "portable_origin.txt",
+                    "installed_version.txt",
+                    "last_update_note.txt",
+                ] {
+                    let _ = fs::remove_file(legacy_dir.join(name));
+                }
+                let _ = fs::remove_dir(legacy_dir);
             }
         }
-    }
-
-    if !running_from_installed {
-        for _ in 0..15 {
-            if !installed_exe.exists() || fs::remove_file(&installed_exe).is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let _ = fs::remove_file(installed_exe.with_extension("exe.old"));
-        let _ = fs::remove_file(installed_exe.with_extension("exe.new"));
-        if let Some(local_dir) = installed_exe.parent() {
-            let _ = fs::remove_dir(local_dir);
-        }
-    } else {
-        std::thread::sleep(Duration::from_millis(400));
     }
 
     if delete_user_data {
@@ -736,16 +647,25 @@ pub fn perform_uninstall(delete_user_data: bool) -> Result<Option<String>, Strin
         }
     }
 
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Executable has no parent folder".to_string())?;
+    if check_dir_writable(exe_dir).is_err() {
+        return Ok(Some(format!(
+            "Startup entry removed and daemon stopped, but this folder is write-protected. Delete {} manually.",
+            config::strip_verbatim_path(&current_exe)
+        )));
+    }
+
     let exe_str = validate_safe_cmd_path(&current_exe)?;
     let old_str = validate_safe_cmd_path(&current_exe.with_extension("exe.old"))?;
     let new_str = validate_safe_cmd_path(&current_exe.with_extension("exe.new"))?;
-    let ping_count = if portable_warning.is_some() { 5 } else { 3 };
 
     let mut script = format!(
-        "ping 127.0.0.1 -n {ping_count} > nul & del /f /q \"{exe_str}\" & del /f /q \"{old_str}\" 2>nul & del /f /q \"{new_str}\" 2>nul"
+        "ping 127.0.0.1 -n 3 > nul & del /f /q \"{exe_str}\" & del /f /q \"{old_str}\" 2>nul & del /f /q \"{new_str}\" 2>nul"
     );
-    if running_from_installed {
-        if let Some(local_dir) = installed_exe.parent() {
+    if running_from_legacy_appdata {
+        if let Some(local_dir) = current_exe.parent() {
             if let Ok(local_dir_str) = validate_safe_cmd_path(local_dir) {
                 script.push_str(&format!(" & rmdir \"{local_dir_str}\" 2>nul"));
             }
@@ -768,7 +688,7 @@ pub fn perform_uninstall(delete_user_data: bool) -> Result<Option<String>, Strin
         let _ = script;
     }
 
-    Ok(portable_warning)
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -913,100 +833,24 @@ mod tests {
     }
 
     #[test]
-    fn dual_copy_install_updates_both_appdata_and_portable_with_matching_sha256() {
-        let dir = std::env::temp_dir().join(format!("netflash_dual_update_{}", std::process::id()));
+    fn rename_swap_rolls_back_when_new_file_missing() {
+        let dir = std::env::temp_dir().join(format!("netflash_swap_rollback_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let appdata_dir = dir.join("AppDataLocal");
-        let docs_dir = dir.join("Documents");
-        fs::create_dir_all(&appdata_dir).expect("create appdata");
-        fs::create_dir_all(&docs_dir).expect("create docs");
+        fs::create_dir_all(&dir).expect("create dir");
 
-        let appdata_exe = appdata_dir.join("netflash.exe");
-        let portable_exe = docs_dir.join("netflash.exe");
-        let verified_new = appdata_dir.join("netflash.exe.new");
-        let origin_file = appdata_dir.join("portable_origin.txt");
-        let ver_file = appdata_dir.join("installed_version.txt");
+        let cur = dir.join("netflash.exe");
+        let missing_new = dir.join("does_not_exist.exe.new");
+        let old = dir.join("netflash.exe.old");
 
-        fs::write(&appdata_exe, b"v0.1.1-appdata").expect("write old appdata");
-        fs::write(&portable_exe, b"v0.1.1-portable").expect("write old portable");
-        config::record_portable_origin_at(&origin_file, &portable_exe, &appdata_exe)
-            .expect("record origin");
+        fs::write(&cur, b"intact-original-binary").expect("write cur");
 
-        let release_payload = b"v0.2.0-release-binary-payload";
-        fs::write(&verified_new, release_payload).expect("write verified new");
-
-        let summary = install_verified_binary_with_portable(
-            &appdata_exe,
-            &verified_new,
-            &appdata_exe,
-            "0.2.0",
-            &origin_file,
-            &ver_file,
-        )
-        .expect("dual copy update");
-
-        assert!(summary.contains("Documents"));
-        assert_eq!(sha256_file(&appdata_exe).unwrap(), sha256_hex(release_payload));
-        assert_eq!(sha256_file(&portable_exe).unwrap(), sha256_hex(release_payload));
-        assert_eq!(config::load_installed_version_at(&ver_file).as_deref(), Some("0.2.0"));
-
-        // Deliberate downgrade updates both files and rewrites installed_version.txt to 0.1.0.
-        let downgrade_payload = b"v0.1.0-downgrade-payload";
-        fs::write(&verified_new, downgrade_payload).expect("write downgrade new");
-        let downgrade_summary = install_verified_binary_with_portable(
-            &appdata_exe,
-            &verified_new,
-            &appdata_exe,
-            "0.1.0",
-            &origin_file,
-            &ver_file,
-        )
-        .expect("deliberate downgrade");
-        assert!(downgrade_summary.contains("Documents"));
+        let err = swap_executable_files(&cur, &missing_new).expect_err("missing new file fails");
+        assert!(err.contains("Could not install replacement executable"));
         assert_eq!(
-            sha256_file(&appdata_exe).unwrap(),
-            sha256_hex(downgrade_payload)
+            fs::read(&cur).expect("cur restored"),
+            b"intact-original-binary"
         );
-        assert_eq!(
-            sha256_file(&portable_exe).unwrap(),
-            sha256_hex(downgrade_payload)
-        );
-        assert_eq!(config::load_installed_version_at(&ver_file).as_deref(), Some("0.1.0"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn dual_copy_install_skips_missing_portable_and_clears_origin_record() {
-        let dir = std::env::temp_dir().join(format!("netflash_missing_port_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let appdata_dir = dir.join("AppDataLocal");
-        fs::create_dir_all(&appdata_dir).expect("create appdata");
-
-        let appdata_exe = appdata_dir.join("netflash.exe");
-        let missing_portable = dir.join("MissingFolder").join("netflash.exe");
-        let verified_new = appdata_dir.join("netflash.exe.new");
-        let origin_file = appdata_dir.join("portable_origin.txt");
-        let ver_file = appdata_dir.join("installed_version.txt");
-
-        fs::write(&appdata_exe, b"old-appdata").expect("write appdata");
-        config::record_portable_origin_at(&origin_file, &missing_portable, &appdata_exe)
-            .expect("record origin");
-        fs::write(&verified_new, b"new-appdata").expect("write new");
-
-        let summary = install_verified_binary_with_portable(
-            &appdata_exe,
-            &verified_new,
-            &appdata_exe,
-            "0.2.0",
-            &origin_file,
-            &ver_file,
-        )
-        .expect("install without missing portable failure");
-
-        assert_eq!(summary, "Updated the installed copy.");
-        assert_eq!(fs::read(&appdata_exe).unwrap(), b"new-appdata");
-        assert!(!origin_file.exists());
+        assert!(!old.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

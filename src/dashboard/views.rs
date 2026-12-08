@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, FontWeight, Image, ImageSource, ObjectFit, SharedString, div, img,
-    prelude::*, px,
+    AnyElement, Context, FontWeight, Image, ImageSource, ObjectFit, ScrollHandle, SharedString,
+    div, img, point, prelude::*, px, relative,
 };
 
 use crate::app_tracker::{AppTrackingMode, AppUsageEntry};
@@ -20,8 +20,8 @@ impl NetFlashDashboard {
         viewport_w: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let compact = viewport_w > 0.0 && viewport_w < 1040.0;
-        let sidebar_w = if compact { px(204.0) } else { px(236.0) };
+        let icon_only = viewport_w > 0.0 && viewport_w < 1040.0;
+        let sidebar_w = if icon_only { px(64.0) } else { px(228.0) };
 
         let status_hex = if self.connected_to_daemon {
             theme::STATUS_OK
@@ -42,11 +42,155 @@ impl NetFlashDashboard {
             .config
             .selected_adapter
             .clone()
-            .unwrap_or_else(|| "Auto Physical".to_string());
+            .unwrap_or_else(|| "Auto".to_string());
 
-        let order_label = match self.config.speed_order {
-            SpeedRowOrder::UploadTop => "\u{2191} Top / \u{2193} Bottom",
-            SpeedRowOrder::DownloadTop => "\u{2193} Top / \u{2191} Bottom",
+        let mut brand_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(charts::brand_logo(if icon_only { 32.0 } else { 34.0 }));
+
+        if !icon_only {
+            brand_row = brand_row.justify_start().px_1().child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_CARD_TITLE))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::color(theme::TEXT_PRIMARY))
+                            .child("NetFlash"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_CAPTION))
+                            .text_color(theme::color(theme::TEXT_MUTED))
+                            .truncate()
+                            .child("Network & Vitals"),
+                    ),
+            );
+        }
+
+        let nav_section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_1))
+            .child(sidebar_nav_item(
+                "nav-overview",
+                0,
+                "Overview",
+                "1",
+                self.active_tab == DashboardTab::Overview,
+                icon_only,
+                cx,
+                |this, cx| this.switch_tab(DashboardTab::Overview, cx),
+            ))
+            .child(sidebar_nav_item(
+                "nav-history",
+                1,
+                "History",
+                "2",
+                self.active_tab == DashboardTab::History,
+                icon_only,
+                cx,
+                |this, cx| this.switch_tab(DashboardTab::History, cx),
+            ))
+            .child(sidebar_nav_item(
+                "nav-settings",
+                2,
+                "Settings",
+                "3",
+                self.active_tab == DashboardTab::Settings,
+                icon_only,
+                cx,
+                |this, cx| this.switch_tab(DashboardTab::Settings, cx),
+            ));
+
+        let status_footer = if icon_only {
+            div()
+                .w_full()
+                .py_2()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size_2p5().rounded_full().bg(theme::color(status_hex)))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .p(px(theme::SPACE_3))
+                .rounded(px(theme::RADIUS_CARD))
+                .bg(theme::color(theme::BG_PANEL))
+                .border_1()
+                .border_color(theme::hairline_border())
+                .flex()
+                .flex_col()
+                .gap(px(theme::SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_CAPTION))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::color(theme::TEXT_SECONDARY))
+                                .child("DAEMON & PILL"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(theme::color_alpha(status_hex, 26))
+                                .child(div().size_1p5().rounded_full().bg(theme::color(status_hex)))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::TEXT_CAPTION))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::color(status_hex))
+                                        .child(status_label),
+                                ),
+                        ),
+                )
+                .child(spec_row("Adapter", adapter_label))
+                .child(spec_row(
+                    "Cadence",
+                    format!(
+                        "{poll_label} \u{2022} {}",
+                        telemetry::format_uptime(self.live.uptime_secs)
+                    ),
+                ))
+                .child(spec_row(
+                    "Today",
+                    telemetry::format_bytes(
+                        self.live
+                            .today_rx_bytes
+                            .saturating_add(self.live.today_tx_bytes),
+                    ),
+                ))
+                .child(spec_row(
+                    "Widget",
+                    if self.config.show_taskbar_widget {
+                        self.config.color_style.label().to_string()
+                    } else {
+                        "Hidden".to_string()
+                    },
+                ))
+                .into_any_element()
         };
 
         div()
@@ -55,191 +199,23 @@ impl NetFlashDashboard {
             .flex_shrink_0()
             .bg(theme::color(theme::BG_SIDEBAR))
             .border_r_1()
-            .border_color(theme::color(theme::BORDER))
-            .p_4()
+            .border_color(theme::hairline_border())
+            .px(px(if icon_only { theme::SPACE_2 } else { theme::SPACE_4 }))
+            .py(px(theme::SPACE_4))
             .flex()
             .flex_col()
             .justify_between()
-            .gap_4()
+            .gap(px(theme::SPACE_4))
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
-                    .gap_5()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .px_1()
-                            .child(charts::brand_logo(36.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme::color(theme::TEXT_PRIMARY))
-                                            .child("NetFlash"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::color(theme::TEXT_MUTED))
-                                            .truncate()
-                                            .child("Taskbar Telemetry"),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::color(theme::TEXT_MUTED))
-                                    .child("CONSOLE"),
-                            )
-                            .child(sidebar_nav_item(
-                                "nav-overview",
-                                0,
-                                "Overview",
-                                "1",
-                                self.active_tab == DashboardTab::Overview,
-                                cx,
-                                |this, cx| this.switch_tab(DashboardTab::Overview, cx),
-                            ))
-                            .child(sidebar_nav_item(
-                                "nav-history",
-                                1,
-                                "History",
-                                "2",
-                                self.active_tab == DashboardTab::History,
-                                cx,
-                                |this, cx| this.switch_tab(DashboardTab::History, cx),
-                            ))
-                            .child(sidebar_nav_item(
-                                "nav-settings",
-                                2,
-                                "Settings",
-                                "3",
-                                self.active_tab == DashboardTab::Settings,
-                                cx,
-                                |this, cx| this.switch_tab(DashboardTab::Settings, cx),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .p_3()
-                            .rounded_xl()
-                            .bg(theme::color(theme::BG_PANEL))
-                            .border_1()
-                            .border_color(theme::color(theme::BORDER))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::color(theme::TEXT_MUTED))
-                                            .child("DAEMON"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(theme::color_alpha(status_hex, 28))
-                                            .child(
-                                                div()
-                                                    .size_1p5()
-                                                    .rounded_full()
-                                                    .bg(theme::color(status_hex)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme::color(status_hex))
-                                                    .child(status_label),
-                                            ),
-                                    ),
-                            )
-                            .child(spec_row("Adapter", adapter_label))
-                            .child(spec_row("Cadence", poll_label.to_string()))
-                            .child(spec_row(
-                                "Today",
-                                telemetry::format_bytes(
-                                    self.live
-                                        .today_rx_bytes
-                                        .saturating_add(self.live.today_tx_bytes),
-                                ),
-                            ))
-                            .child(spec_row(
-                                "Session",
-                                telemetry::format_uptime(self.live.uptime_secs),
-                            )),
-                    ),
+                    .gap(px(theme::SPACE_6))
+                    .child(brand_row)
+                    .child(nav_section),
             )
-            .child(
-                div()
-                    .p_3()
-                    .rounded_xl()
-                    .bg(theme::color(theme::BG_PANEL))
-                    .border_1()
-                    .border_color(theme::color(theme::BORDER))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::color(theme::TEXT_MUTED))
-                            .child("TASKBAR PILL"),
-                    )
-                    .child(spec_row(
-                        "Widget",
-                        if self.config.show_taskbar_widget {
-                            "Visible".to_string()
-                        } else {
-                            "Hidden".to_string()
-                        },
-                    ))
-                    .child(spec_row("Order", order_label.to_string()))
-                    .child(spec_row(
-                        "Type",
-                        format!(
-                            "{} {}",
-                            self.config.font_weight.label(),
-                            self.config.font_size_px
-                        ),
-                    ))
-                    .child(spec_row(
-                        "Style",
-                        self.config.color_style.label().to_string(),
-                    )),
-            )
+            .child(status_footer)
     }
 
     pub(super) fn render_top_bar(
@@ -261,7 +237,7 @@ impl NetFlashDashboard {
                     .bg(theme::color_alpha(theme::ACCENT_CYAN, 26))
                     .border_1()
                     .border_color(theme::color_alpha(theme::ACCENT_CYAN, 110))
-                    .text_xs()
+                    .text_size(px(theme::TEXT_CAPTION))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::color(theme::ACCENT_CYAN))
                     .cursor_pointer()
@@ -282,28 +258,23 @@ impl NetFlashDashboard {
             ),
             DashboardTab::History => (
                 "History",
-                "Hourly, 7-day, and 30-day transfer totals alongside per-app history",
+                "Hourly, 7-day, and 30-day totals with per-application history",
             ),
             DashboardTab::Settings => (
                 "Settings",
-                "Live-synced taskbar widget typography, layout, hover flyout, and startup",
+                "Appearance, taskbar widget formatting, telemetry, startup, and updates",
             ),
         };
-
-        let sample = &self.live.sample;
-        let unit = self.config.rate_unit;
-        let cpu_hex = theme::usage_hex(sample.cpu_pct, theme::ACCENT_CYAN);
-        let mem_hex = theme::usage_hex(sample.mem_pct, theme::ACCENT_VIOLET);
 
         let mut left = div()
             .flex()
             .flex_col()
-            .gap_0p5()
+            .gap(px(2.0))
             .flex_1()
             .min_w_0()
             .child(
                 div()
-                    .text_lg()
+                    .text_size(px(theme::TEXT_PAGE_TITLE))
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme::color(theme::TEXT_PRIMARY))
                     .child(title),
@@ -312,56 +283,65 @@ impl NetFlashDashboard {
         if !narrow {
             left = left.child(
                 div()
-                    .text_xs()
+                    .text_size(px(theme::TEXT_SECONDARY_PX))
                     .text_color(theme::color(theme::TEXT_MUTED))
                     .truncate()
                     .child(subtitle),
             );
         }
 
+        let mut right = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(theme::SPACE_2))
+            .flex_shrink_0()
+            .children(update_pill);
+
+        // Keep Overview header calm by omitting redundant live pills already on hero cards & gauges.
+        if self.active_tab != DashboardTab::Overview {
+            let sample = &self.live.sample;
+            let unit = self.config.rate_unit;
+            let cpu_hex = theme::usage_hex(sample.cpu_pct, theme::ACCENT_CYAN);
+            let mem_hex = theme::usage_hex(sample.mem_pct, theme::ACCENT_VIOLET);
+            right = right
+                .child(vital_chip(
+                    theme::ACCENT_AMBER,
+                    "\u{2191}",
+                    telemetry::format_rate(sample.tx_bps, unit),
+                ))
+                .child(vital_chip(
+                    theme::ACCENT_EMERALD,
+                    "\u{2193}",
+                    telemetry::format_rate(sample.rx_bps, unit),
+                ))
+                .child(vital_chip(
+                    cpu_hex,
+                    "CPU",
+                    format!("{:.1}%", sample.cpu_pct),
+                ))
+                .child(vital_chip(
+                    mem_hex,
+                    "RAM",
+                    format!("{:.1}%", sample.mem_pct),
+                ));
+        }
+
         div()
             .w_full()
-            .h(px(62.0))
+            .h(px(68.0))
             .flex_shrink_0()
-            .px(if compact { px(16.0) } else { px(24.0) })
-            .bg(theme::color(theme::BG_SIDEBAR))
+            .px(px(if compact { theme::SPACE_4 } else { theme::SPACE_6 }))
+            .bg(theme::color(theme::BG_BASE))
             .border_b_1()
-            .border_color(theme::color(theme::BORDER))
+            .border_color(theme::hairline_border())
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap_3()
+            .gap(px(theme::SPACE_3))
             .child(left)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .children(update_pill)
-                    .child(vital_chip(
-                        theme::ACCENT_AMBER,
-                        "\u{2191}",
-                        telemetry::format_rate(sample.tx_bps, unit),
-                    ))
-                    .child(vital_chip(
-                        theme::ACCENT_EMERALD,
-                        "\u{2193}",
-                        telemetry::format_rate(sample.rx_bps, unit),
-                    ))
-                    .child(vital_chip(
-                        cpu_hex,
-                        "CPU",
-                        format!("{:.1}%", sample.cpu_pct),
-                    ))
-                    .child(vital_chip(
-                        mem_hex,
-                        "RAM",
-                        format!("{:.1}%", sample.mem_pct),
-                    )),
-            )
+            .child(right)
     }
 
     pub(super) fn render_status_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -376,21 +356,21 @@ impl NetFlashDashboard {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px_6()
-                .py_2()
-                .bg(theme::color_alpha(accent, 28))
+                .px(px(theme::SPACE_6))
+                .py(px(theme::SPACE_2))
+                .bg(theme::color_alpha(accent, 26))
                 .border_b_1()
                 .border_color(theme::color_alpha(accent, 90))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_3()
+                .gap(px(theme::SPACE_3))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
+                        .text_size(px(theme::TEXT_SECONDARY_PX))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::color(theme::TEXT_PRIMARY))
                         .truncate()
@@ -401,9 +381,9 @@ impl NetFlashDashboard {
                         .id("dismiss-banner")
                         .flex_shrink_0()
                         .px_2p5()
-                        .py_0p5()
-                        .rounded_md()
-                        .text_xs()
+                        .py_1()
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .text_size(px(theme::TEXT_CAPTION))
                         .text_color(theme::color(theme::TEXT_SECONDARY))
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::color(theme::BG_HOVER)))
@@ -457,10 +437,11 @@ impl NetFlashDashboard {
             .max()
             .unwrap_or(0)
             .max(1);
-        let mut live_app_rows: Vec<AnyElement> = Vec::with_capacity(top_apps.len().min(8));
-        for app in top_apps.iter().take(8) {
+        let mut live_app_rows: Vec<AnyElement> = Vec::with_capacity(top_apps.len().min(64));
+        for (idx, app) in top_apps.iter().take(64).enumerate() {
             let icon = self.icon_cache.get(app.exe_path.as_deref());
             live_app_rows.push(app_usage_row(
+                idx,
                 app,
                 max_app_bytes,
                 unit,
@@ -471,26 +452,27 @@ impl NetFlashDashboard {
         }
 
         let mut adapter_rows: Vec<AnyElement> = Vec::with_capacity(adapters.len());
-        for nic in adapters {
-            adapter_rows.push(adapter_row(nic, unit, compact));
+        for (idx, nic) in adapters.iter().enumerate() {
+            adapter_rows.push(adapter_row(idx > 0, nic, unit, compact));
         }
 
-        let app_mode_badge = if !self.config.track_app_usage {
+        let app_mode_label = if !self.config.track_app_usage {
             "Disabled in Settings"
         } else {
             match self.live.app_tracking_mode {
                 AppTrackingMode::ExactActive => "Exact TCP EStats",
-                AppTrackingMode::ExactRequestedButNotElevated => "Estimate (Not Elevated)",
-                AppTrackingMode::Estimate => "Estimate (Socket + Process I/O)",
+                AppTrackingMode::ExactRequestedButNotElevated => "Run as Admin for Exact",
+                AppTrackingMode::Estimate => "Socket + Process I/O",
             }
         };
-        let show_estimate_badge = self.live.app_tracking_mode != AppTrackingMode::ExactActive;
+        let show_estimate_chip = self.config.track_app_usage
+            && self.live.app_tracking_mode != AppTrackingMode::ExactActive;
 
         let mut col = div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(if compact { px(16.0) } else { px(20.0) })
+            .gap(px(if compact { theme::SPACE_4 } else { 20.0 }))
             .child(responsive_two_col(
                 narrow,
                 speed_hero_card(
@@ -499,6 +481,7 @@ impl NetFlashDashboard {
                     telemetry::format_rate(sample.rx_bps, unit),
                     telemetry::format_rate(stats.peak_rx_bps, unit),
                     telemetry::format_rate(stats.avg_rx_bps, unit),
+                    &rx_series,
                     theme::ACCENT_EMERALD,
                     narrow,
                 ),
@@ -508,6 +491,7 @@ impl NetFlashDashboard {
                     telemetry::format_rate(sample.tx_bps, unit),
                     telemetry::format_rate(stats.peak_tx_bps, unit),
                     telemetry::format_rate(stats.avg_tx_bps, unit),
+                    &tx_series,
                     theme::ACCENT_AMBER,
                     narrow,
                 ),
@@ -516,18 +500,23 @@ impl NetFlashDashboard {
         if budget_gb > 0 {
             let budget_bytes = (budget_gb as u64) * 1024 * 1024 * 1024;
             let pct = ((today_total as f64 / budget_bytes.max(1) as f64) * 100.0) as f32;
-            col = col.child(panel(
+            col = col.child(panel_card(
                 "Daily Data Budget",
-                Some(SharedString::from(format!(
-                    "{} / {} GB ({:.1}%)",
-                    telemetry::format_bytes(today_total),
-                    budget_gb,
-                    pct
-                ))),
+                None,
+                div()
+                    .text_size(px(theme::TEXT_SECONDARY_PX))
+                    .text_color(theme::color(theme::TEXT_SECONDARY))
+                    .child(format!(
+                        "{} / {} GB ({:.1}%)",
+                        telemetry::format_bytes(today_total),
+                        budget_gb,
+                        pct
+                    ))
+                    .into_any_element(),
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap(px(theme::SPACE_2))
                     .child(charts::usage_bar(
                         pct,
                         theme::ACCENT_CYAN,
@@ -539,7 +528,7 @@ impl NetFlashDashboard {
                             .flex()
                             .flex_row()
                             .justify_between()
-                            .text_xs()
+                            .text_size(px(theme::TEXT_CAPTION))
                             .text_color(theme::color(theme::TEXT_MUTED))
                             .child(format!(
                                 "Today \u{2191} {}  \u{2022}  \u{2193} {}",
@@ -555,33 +544,24 @@ impl NetFlashDashboard {
         }
 
         col = col
-            .child(panel(
-                "Live Bandwidth Waveform",
-                Some(SharedString::from(format!(
-                    "Today {}  \u{2022}  Peak \u{2193} {}",
-                    telemetry::format_bytes(today_total),
-                    telemetry::format_rate(stats.peak_rx_bps, unit)
-                ))),
+            .child(panel_card(
+                "Live Bandwidth",
+                None,
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_4()
-                            .child(legend_dot(
-                                theme::ACCENT_EMERALD,
-                                format!("Download {}", telemetry::format_rate(sample.rx_bps, unit)),
-                            ))
-                            .child(legend_dot(
-                                theme::ACCENT_AMBER,
-                                format!("Upload {}", telemetry::format_rate(sample.tx_bps, unit)),
-                            )),
-                    )
-                    .child(charts::dual_bandwidth_chart(rx_series, tx_series, 185.0)),
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme::SPACE_4))
+                    .child(legend_dot(
+                        theme::ACCENT_EMERALD,
+                        format!("Download {}", telemetry::format_rate(sample.rx_bps, unit)),
+                    ))
+                    .child(legend_dot(
+                        theme::ACCENT_AMBER,
+                        format!("Upload {}", telemetry::format_rate(sample.tx_bps, unit)),
+                    ))
+                    .into_any_element(),
+                charts::dual_bandwidth_chart(&rx_series, &tx_series, unit, 192.0),
             ))
             .child(responsive_two_col(
                 narrow,
@@ -591,7 +571,7 @@ impl NetFlashDashboard {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_4()
+                        .gap(px(theme::SPACE_4))
                         .child(charts::radial_gauge(
                             sample.cpu_pct,
                             "CPU",
@@ -605,18 +585,15 @@ impl NetFlashDashboard {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap_2()
+                                .gap(px(theme::SPACE_2))
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(px(theme::TEXT_CARD_TITLE))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::color(theme::TEXT_PRIMARY))
                                         .child("Processor Load"),
                                 )
-                                .child(metric_kv(
-                                    "Current",
-                                    format!("{:.1}%", sample.cpu_pct),
-                                ))
+                                .child(metric_kv("Current", format!("{:.1}%", sample.cpu_pct)))
                                 .child(metric_kv(
                                     "Session Peak",
                                     format!("{:.1}%", stats.peak_cpu_pct),
@@ -625,7 +602,7 @@ impl NetFlashDashboard {
                                     sample.cpu_pct,
                                     theme::ACCENT_CYAN,
                                     theme::ACCENT_INDIGO,
-                                    6.0,
+                                    5.0,
                                 )),
                         ),
                 ),
@@ -635,7 +612,7 @@ impl NetFlashDashboard {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_4()
+                        .gap(px(theme::SPACE_4))
                         .child(charts::radial_gauge(
                             sample.mem_pct,
                             "RAM",
@@ -649,10 +626,10 @@ impl NetFlashDashboard {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap_2()
+                                .gap(px(theme::SPACE_2))
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(px(theme::TEXT_CARD_TITLE))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::color(theme::TEXT_PRIMARY))
                                         .child("Physical Memory"),
@@ -676,49 +653,36 @@ impl NetFlashDashboard {
                         ),
                 ),
             ))
-            .child(panel(
+            .child(panel_card(
                 "Live Network Applications",
-                Some(SharedString::from(app_mode_badge)),
+                show_estimate_chip.then_some("Estimate"),
+                div()
+                    .text_size(px(theme::TEXT_CAPTION))
+                    .text_color(theme::color(theme::TEXT_MUTED))
+                    .child(app_mode_label)
+                    .into_any_element(),
                 if !self.config.track_app_usage {
-                    div()
-                        .py_3()
-                        .text_xs()
-                        .text_color(theme::color(theme::TEXT_MUTED))
-                        .child("Per-app network tracking is disabled. Enable it in Settings to inspect app traffic.")
+                    empty_table_state("Per-app network tracking is disabled in Settings.")
                         .into_any_element()
                 } else if live_app_rows.is_empty() {
-                    div()
-                        .py_3()
-                        .text_xs()
-                        .text_color(theme::color(theme::TEXT_MUTED))
-                        .child("No active application traffic detected yet.")
-                        .into_any_element()
+                    empty_table_state("No app traffic yet").into_any_element()
                 } else {
-                    app_table_container(true, compact, show_estimate_badge, live_app_rows)
-                        .into_any_element()
+                    app_table_container(true, compact, live_app_rows).into_any_element()
                 },
             ))
-            .child(panel(
+            .child(panel_card(
                 "Active Network Adapters",
-                Some(SharedString::from(format!(
-                    "{active_adapter_count} up / {} detected",
-                    adapters.len()
-                ))),
+                None,
+                div()
+                    .text_size(px(theme::TEXT_CAPTION))
+                    .text_color(theme::color(theme::TEXT_MUTED))
+                    .child(format!("{active_adapter_count} up / {} detected", adapters.len()))
+                    .into_any_element(),
                 if adapter_rows.is_empty() {
-                    div()
-                        .py_3()
-                        .text_xs()
-                        .text_color(theme::color(theme::TEXT_MUTED))
-                        .child("No active network adapters reported yet.")
-                        .into_any_element()
+                    empty_table_state("No active network adapters detected yet.").into_any_element()
                 } else {
                     div()
                         .w_full()
-                        .rounded_xl()
-                        .bg(theme::color(theme::BG_SURFACE))
-                        .border_1()
-                        .border_color(theme::color(theme::BORDER_SUBTLE))
-                        .overflow_hidden()
                         .flex()
                         .flex_col()
                         .children(adapter_rows)
@@ -726,7 +690,7 @@ impl NetFlashDashboard {
                 },
             ));
 
-        scroll_page("overview-scroll", compact, col)
+        scroll_page("overview-scroll", compact, None, col)
     }
 
     pub(super) fn render_history(
@@ -747,7 +711,7 @@ impl NetFlashDashboard {
         let peak_rx = payload.map(|h| h.peak_rx_bps).unwrap_or(0);
         let peak_tx = payload.map(|h| h.peak_tx_bps).unwrap_or(0);
 
-        let buckets = payload.map(|h| h.buckets.clone()).unwrap_or_default();
+        let buckets = payload.map(|h| h.buckets.as_slice()).unwrap_or(&[]);
         let cpu_trend: Vec<f32> = payload
             .map(|h| h.session_samples.iter().map(|s| s.cpu_pct).collect())
             .unwrap_or_default();
@@ -762,10 +726,11 @@ impl NetFlashDashboard {
             .max()
             .unwrap_or(0)
             .max(1);
-        let mut history_app_rows: Vec<AnyElement> = Vec::with_capacity(app_usage.len());
-        for app in app_usage {
+        let mut history_app_rows: Vec<AnyElement> = Vec::with_capacity(app_usage.len().min(64));
+        for (idx, app) in app_usage.iter().take(64).enumerate() {
             let icon = self.icon_cache.get(app.exe_path.as_deref());
             history_app_rows.push(app_usage_row(
+                idx,
                 app,
                 max_app_total,
                 unit,
@@ -789,7 +754,7 @@ impl NetFlashDashboard {
                 .flex()
                 .flex_col()
                 .items_start()
-                .gap_3()
+                .gap(px(theme::SPACE_3))
         } else {
             div()
                 .w_full()
@@ -798,86 +763,84 @@ impl NetFlashDashboard {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_3()
+                .gap(px(theme::SPACE_3))
         }
         .child(
             div()
                 .p_1()
-                .rounded_xl()
-                .bg(theme::color(theme::BG_PANEL))
+                .rounded(px(theme::RADIUS_CONTROL))
+                .bg(theme::color(theme::BG_SURFACE))
                 .border_1()
-                .border_color(theme::color(theme::BORDER))
+                .border_color(theme::hairline_border())
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1()
-                    .child(range_pill(
-                        "range-hour",
-                        "Last Hour (1s)",
-                        range == HistoryRange::LastHour,
-                        cx,
-                        |this, cx| this.set_history_range(HistoryRange::LastHour, cx),
-                    ))
-                    .child(range_pill(
-                        "range-today",
-                        "Today (Hourly)",
-                        range == HistoryRange::TodayHourly,
-                        cx,
-                        |this, cx| this.set_history_range(HistoryRange::TodayHourly, cx),
-                    ))
-                    .child(range_pill(
-                        "range-7d",
-                        "7 Days",
-                        range == HistoryRange::Last7Days,
-                        cx,
-                        |this, cx| this.set_history_range(HistoryRange::Last7Days, cx),
-                    ))
-                    .child(range_pill(
-                        "range-30d",
-                        "30 Days",
-                        range == HistoryRange::Last30Days,
-                        cx,
-                        |this, cx| this.set_history_range(HistoryRange::Last30Days, cx),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1p5()
-                            .rounded_full()
-                            .bg(theme::color(theme::BG_PANEL))
-                            .border_1()
-                            .border_color(theme::color(theme::BORDER))
-                            .text_xs()
-                            .text_color(theme::color(theme::TEXT_SECONDARY))
-                            .child(format!("{} buckets", buckets.len())),
-                    )
-                    .child(
-                        div()
-                            .id("export-csv-btn")
-                            .px_3()
-                            .py_1p5()
-                            .rounded_lg()
-                            .bg(theme::color(theme::BG_PANEL))
-                            .border_1()
-                            .border_color(theme::color(theme::BORDER_HIGHLIGHT))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::color(theme::TEXT_PRIMARY))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::color(theme::BG_HOVER)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.export_history_csv(cx);
-                            }))
-                            .child("Export CSV"),
-                    ),
-            );
+                .child(range_pill(
+                    "range-hour",
+                    "Last Hour",
+                    range == HistoryRange::LastHour,
+                    cx,
+                    |this, cx| this.set_history_range(HistoryRange::LastHour, cx),
+                ))
+                .child(range_pill(
+                    "range-today",
+                    "Today (Hourly)",
+                    range == HistoryRange::TodayHourly,
+                    cx,
+                    |this, cx| this.set_history_range(HistoryRange::TodayHourly, cx),
+                ))
+                .child(range_pill(
+                    "range-7d",
+                    "7 Days",
+                    range == HistoryRange::Last7Days,
+                    cx,
+                    |this, cx| this.set_history_range(HistoryRange::Last7Days, cx),
+                ))
+                .child(range_pill(
+                    "range-30d",
+                    "30 Days",
+                    range == HistoryRange::Last30Days,
+                    cx,
+                    |this, cx| this.set_history_range(HistoryRange::Last30Days, cx),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(theme::SPACE_2))
+                .child(
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(theme::color(theme::BG_SURFACE))
+                        .text_size(px(theme::TEXT_CAPTION))
+                        .text_color(theme::color(theme::TEXT_SECONDARY))
+                        .child(format!("{} buckets", buckets.len())),
+                )
+                .child(
+                    div()
+                        .id("export-csv-btn")
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(theme::color(theme::BG_PANEL))
+                        .border_1()
+                        .border_color(theme::hairline_border())
+                        .text_size(px(theme::TEXT_SECONDARY_PX))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::color(theme::TEXT_PRIMARY))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::color(theme::BG_HOVER)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.export_history_csv(cx);
+                        }))
+                        .child("Export CSV"),
+                ),
+        );
 
         let stats_row = if narrow {
             div()
@@ -885,140 +848,194 @@ impl NetFlashDashboard {
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .child(summary_stat_card(
-                    "Downloaded",
-                    telemetry::format_bytes(total_rx),
-                    format!("Peak {}", telemetry::format_rate(peak_rx, unit)),
-                    theme::ACCENT_EMERALD,
-                    true,
-                ))
-                .child(summary_stat_card(
-                    "Uploaded",
-                    telemetry::format_bytes(total_tx),
-                    format!("Peak {}", telemetry::format_rate(peak_tx, unit)),
-                    theme::ACCENT_AMBER,
-                    true,
-                ))
-                .child(summary_stat_card(
-                    "Combined Volume",
-                    telemetry::format_bytes(combined),
-                    "RX + TX Total".to_string(),
-                    theme::ACCENT_CYAN,
-                    true,
-                ))
+                .gap(px(theme::SPACE_3))
         } else {
             div()
                 .w_full()
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
-                .gap_4()
-                .child(summary_stat_card(
-                    "Downloaded",
-                    telemetry::format_bytes(total_rx),
-                    format!("Peak {}", telemetry::format_rate(peak_rx, unit)),
-                    theme::ACCENT_EMERALD,
-                    false,
-                ))
-                .child(summary_stat_card(
-                    "Uploaded",
-                    telemetry::format_bytes(total_tx),
-                    format!("Peak {}", telemetry::format_rate(peak_tx, unit)),
-                    theme::ACCENT_AMBER,
-                    false,
-                ))
-                .child(summary_stat_card(
-                    "Combined Volume",
-                    telemetry::format_bytes(combined),
-                    "RX + TX Total".to_string(),
-                    theme::ACCENT_CYAN,
-                    false,
-                ))
-        };
+                .gap(px(theme::SPACE_4))
+        }
+        .child(summary_stat_card(
+            "Downloaded",
+            telemetry::format_bytes(total_rx),
+            format!("Peak {}", telemetry::format_rate(peak_rx, unit)),
+            theme::ACCENT_EMERALD,
+            narrow,
+        ))
+        .child(summary_stat_card(
+            "Uploaded",
+            telemetry::format_bytes(total_tx),
+            format!("Peak {}", telemetry::format_rate(peak_tx, unit)),
+            theme::ACCENT_AMBER,
+            narrow,
+        ))
+        .child(summary_stat_card(
+            "Combined Volume",
+            telemetry::format_bytes(combined),
+            "RX + TX Total".to_string(),
+            theme::ACCENT_CYAN,
+            narrow,
+        ));
+
+        let hovered_bucket = self
+            .hovered_history_bar
+            .and_then(|idx| buckets.get(idx))
+            .map(|b| {
+                div()
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(theme::color(theme::BG_ELEVATED))
+                    .text_size(px(theme::TEXT_CAPTION))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::color(theme::TEXT_PRIMARY))
+                    .child(format!(
+                        "{}  \u{2193} {}  \u{2191} {}",
+                        b.label,
+                        telemetry::format_bytes(b.rx_bytes),
+                        telemetry::format_bytes(b.tx_bytes)
+                    ))
+            });
+
+        let bar_hit_count = buckets.len().min(160);
+        let mut bar_hits: Vec<AnyElement> = Vec::with_capacity(bar_hit_count);
+        for idx in 0..bar_hit_count {
+            bar_hits.push(
+                div()
+                    .id(("hist-bar-hit", idx))
+                    .flex_1()
+                    .h_full()
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            if this.hovered_history_bar != Some(idx) {
+                                this.hovered_history_bar = Some(idx);
+                                cx.notify();
+                            }
+                        } else if this.hovered_history_bar == Some(idx) {
+                            this.hovered_history_bar = None;
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        let x_labels = charts::sample_axis_labels(buckets, 8);
+        let mut x_label_els: Vec<AnyElement> = Vec::with_capacity(x_labels.len());
+        for lbl in x_labels {
+            x_label_els.push(
+                div()
+                    .text_size(px(theme::TEXT_CAPTION))
+                    .text_color(theme::color(theme::TEXT_MUTED))
+                    .child(lbl)
+                    .into_any_element(),
+            );
+        }
+
+        let show_estimate_chip = self.config.track_app_usage
+            && self.live.app_tracking_mode != AppTrackingMode::ExactActive;
 
         let col = div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(if compact { px(16.0) } else { px(20.0) })
+            .gap(px(if compact { theme::SPACE_4 } else { 20.0 }))
             .child(controls_bar)
             .child(stats_row)
-            .child(panel(
+            .child(panel_card(
                 range_title,
-                Some(SharedString::from("Download vs. Upload")),
+                None,
                 div()
                     .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme::SPACE_4))
+                    .children(hovered_bucket)
+                    .child(legend_dot(theme::ACCENT_EMERALD, "Download".to_string()))
+                    .child(legend_dot(theme::ACCENT_AMBER, "Upload".to_string()))
+                    .into_any_element(),
+                div()
+                    .w_full()
+                    .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap(px(theme::SPACE_2))
                     .child(
                         div()
+                            .relative()
+                            .w_full()
+                            .child(charts::transfer_bar_chart_plot(
+                                buckets,
+                                self.hovered_history_bar,
+                                200.0,
+                            ))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .pl(px(64.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_stretch()
+                                    .children(bar_hits),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .pl(px(64.0))
+                            .pr_1()
                             .flex()
                             .flex_row()
-                            .items_center()
-                            .gap_4()
-                            .child(legend_dot(theme::ACCENT_EMERALD, "Download".to_string()))
-                            .child(legend_dot(theme::ACCENT_AMBER, "Upload".to_string())),
-                    )
-                    .child(charts::transfer_bar_chart(buckets, 200.0)),
+                            .justify_between()
+                            .children(x_label_els),
+                    ),
             ))
-            .child(panel(
+            .child(panel_card(
                 "Application Data Usage History",
-                Some(SharedString::from(if !self.config.track_app_usage {
-                    "Tracking Disabled".to_string()
-                } else {
-                    format!("Top {} apps", history_app_rows.len())
-                })),
+                show_estimate_chip.then_some("Estimate"),
+                div()
+                    .text_size(px(theme::TEXT_CAPTION))
+                    .text_color(theme::color(theme::TEXT_MUTED))
+                    .child(if !self.config.track_app_usage {
+                        "Tracking Disabled".to_string()
+                    } else {
+                        format!("Top {} apps", history_app_rows.len())
+                    })
+                    .into_any_element(),
                 if !self.config.track_app_usage {
-                    div()
-                        .py_3()
-                        .text_xs()
-                        .text_color(theme::color(theme::TEXT_MUTED))
-                        .child("Enable \"Track Per-App Network Usage\" in Settings to record application totals.")
-                        .into_any_element()
-                } else if history_app_rows.is_empty() {
-                    div()
-                        .py_3()
-                        .text_xs()
-                        .text_color(theme::color(theme::TEXT_MUTED))
-                        .child("No application network history recorded for this period yet.")
-                        .into_any_element()
-                } else {
-                    app_table_container(
-                        false,
-                        compact,
-                        self.live.app_tracking_mode != AppTrackingMode::ExactActive,
-                        history_app_rows,
+                    empty_table_state(
+                        "Enable \"Track Per-App Network Usage\" in Settings to record application totals.",
                     )
                     .into_any_element()
+                } else if history_app_rows.is_empty() {
+                    empty_table_state("No app traffic yet").into_any_element()
+                } else {
+                    app_table_container(false, compact, history_app_rows).into_any_element()
                 },
             ))
-            .child(panel(
+            .child(panel_card(
                 "Session CPU & Memory Load Trend",
-                Some(SharedString::from(format!("{} samples", cpu_trend.len()))),
+                None,
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_4()
-                            .child(legend_dot(
-                                theme::ACCENT_CYAN,
-                                format!("CPU {:.1}%", self.live.sample.cpu_pct),
-                            ))
-                            .child(legend_dot(
-                                theme::ACCENT_VIOLET,
-                                format!("RAM {:.1}%", self.live.sample.mem_pct),
-                            )),
-                    )
-                    .child(charts::dual_percent_chart(cpu_trend, mem_trend, 175.0)),
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme::SPACE_4))
+                    .child(legend_dot(
+                        theme::ACCENT_CYAN,
+                        format!("CPU {:.1}%", self.live.sample.cpu_pct),
+                    ))
+                    .child(legend_dot(
+                        theme::ACCENT_VIOLET,
+                        format!("RAM {:.1}%", self.live.sample.mem_pct),
+                    ))
+                    .into_any_element(),
+                charts::dual_percent_chart(&cpu_trend, &mem_trend, 172.0),
             ));
 
-        scroll_page("history-scroll", compact, col)
+        scroll_page("history-scroll", compact, None, col)
     }
 
     pub(super) fn render_settings(
@@ -1027,8 +1044,414 @@ impl NetFlashDashboard {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let compact = viewport_w > 0.0 && viewport_w < 1040.0;
-
+        let show_index = viewport_w >= 1140.0;
         let cfg = &self.config;
+
+        // 1. Appearance group (dashboard theme with swatches + taskbar & hover summary theme)
+        let appearance_group = settings_group_card(
+            "Appearance",
+            "Dashboard color palette and taskbar pill theme",
+            vec![
+                grouped_row(
+                    compact,
+                    false,
+                    "NetFlash App UI Theme",
+                    "Choose dark, OLED black, or light surfaces",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(theme::SPACE_2))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::SPACE_1))
+                                .child(theme_swatch_option(
+                                    "dash-theme-obsidian",
+                                    DashboardTheme::ObsidianDark,
+                                    cfg.dashboard_theme == DashboardTheme::ObsidianDark,
+                                    cx,
+                                ))
+                                .child(theme_swatch_option(
+                                    "dash-theme-oled",
+                                    DashboardTheme::OledBlack,
+                                    cfg.dashboard_theme == DashboardTheme::OledBlack,
+                                    cx,
+                                ))
+                                .child(theme_swatch_option(
+                                    "dash-theme-midnight",
+                                    DashboardTheme::MidnightSlate,
+                                    cfg.dashboard_theme == DashboardTheme::MidnightSlate,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::SPACE_1))
+                                .child(theme_swatch_option(
+                                    "dash-theme-daylight",
+                                    DashboardTheme::DaylightLight,
+                                    cfg.dashboard_theme == DashboardTheme::DaylightLight,
+                                    cx,
+                                ))
+                                .child(theme_swatch_option(
+                                    "dash-theme-paper",
+                                    DashboardTheme::PaperWarm,
+                                    cfg.dashboard_theme == DashboardTheme::PaperWarm,
+                                    cx,
+                                )),
+                        ),
+                )
+                .into_any_element(),
+                grouped_row(
+                    compact,
+                    true,
+                    "Taskbar & Hover Summary Theme",
+                    "Color palette for the taskbar speed pill and hover flyout",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(theme::SPACE_1))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::SPACE_1))
+                                .child(widget_style_btn(
+                                    "style-mono",
+                                    WidgetColorStyle::CleanMonochrome,
+                                    cfg.color_style,
+                                    cx,
+                                ))
+                                .child(widget_style_btn(
+                                    "style-accent",
+                                    WidgetColorStyle::SubtleAccent,
+                                    cfg.color_style,
+                                    cx,
+                                ))
+                                .child(widget_style_btn(
+                                    "style-oled",
+                                    WidgetColorStyle::OledBlack,
+                                    cfg.color_style,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::SPACE_1))
+                                .child(widget_style_btn(
+                                    "style-ocean",
+                                    WidgetColorStyle::OceanBreeze,
+                                    cfg.color_style,
+                                    cx,
+                                ))
+                                .child(widget_style_btn(
+                                    "style-frosted",
+                                    WidgetColorStyle::FrostedLight,
+                                    cfg.color_style,
+                                    cx,
+                                )),
+                        ),
+                )
+                .into_any_element(),
+            ],
+        );
+
+        // 2. Taskbar widget group
+        let taskbar_group = settings_group_card(
+            "Taskbar widget",
+            "Live-synced native Win32 pill next to the system tray",
+            vec![
+                div()
+                    .w_full()
+                    .pb(px(theme::SPACE_3))
+                    .child(render_taskbar_pill_preview(cfg, &self.live.sample))
+                    .into_any_element(),
+                grouped_toggle_row(
+                    "set-show-widget",
+                    true,
+                    "Show Taskbar Speed Widget",
+                    "Display the overlay pill on the Windows taskbar",
+                    cfg.show_taskbar_widget,
+                    cx,
+                    |this, cx| {
+                        let mut next = this.config.clone();
+                        next.show_taskbar_widget = !next.show_taskbar_widget;
+                        this.apply_config_change(next, cx);
+                    },
+                )
+                .into_any_element(),
+                grouped_toggle_row(
+                    "set-show-net",
+                    true,
+                    "Show Network Speed",
+                    "Include live upload and download rates in the pill",
+                    cfg.show_network,
+                    cx,
+                    |this, cx| {
+                        let mut next = this.config.clone();
+                        next.show_network = !next.show_network;
+                        this.apply_config_change(next, cx);
+                    },
+                )
+                .into_any_element(),
+                grouped_toggle_row(
+                    "set-show-cpu",
+                    true,
+                    "Show CPU % in Taskbar",
+                    "Append processor utilization beside network speed",
+                    cfg.show_cpu,
+                    cx,
+                    |this, cx| {
+                        let mut next = this.config.clone();
+                        next.show_cpu = !next.show_cpu;
+                        this.apply_config_change(next, cx);
+                    },
+                )
+                .into_any_element(),
+                grouped_toggle_row(
+                    "set-show-ram",
+                    true,
+                    "Show RAM % in Taskbar",
+                    "Append memory utilization beside network speed",
+                    cfg.show_ram,
+                    cx,
+                    |this, cx| {
+                        let mut next = this.config.clone();
+                        next.show_ram = !next.show_ram;
+                        this.apply_config_change(next, cx);
+                    },
+                )
+                .into_any_element(),
+                grouped_toggle_row(
+                    "set-hover-flyout",
+                    true,
+                    "Show Taskbar Hover Flyout",
+                    "Show today totals and top apps on mouse hover",
+                    cfg.show_hover_flyout,
+                    cx,
+                    |this, cx| {
+                        let mut next = this.config.clone();
+                        next.show_hover_flyout = !next.show_hover_flyout;
+                        this.apply_config_change(next, cx);
+                    },
+                )
+                .into_any_element(),
+                grouped_toggle_row(
+                    "set-autohide",
+                    true,
+                    "Auto-Hide in Fullscreen Apps",
+                    "Hide the taskbar pill during fullscreen games or video",
+                    cfg.auto_hide_fullscreen,
+                    cx,
+                    |this, cx| {
+                        let mut next = this.config.clone();
+                        next.auto_hide_fullscreen = !next.auto_hide_fullscreen;
+                        this.apply_config_change(next, cx);
+                    },
+                )
+                .into_any_element(),
+                grouped_row(
+                    compact,
+                    true,
+                    "Speed Row Order",
+                    "Choose whether upload or download appears first",
+                    segmented_group(vec![
+                        segmented_option(
+                            "order-up-top",
+                            "\u{2191} Upload",
+                            cfg.speed_order == SpeedRowOrder::UploadTop,
+                            cx,
+                            |this, cx| {
+                                let mut next = this.config.clone();
+                                next.speed_order = SpeedRowOrder::UploadTop;
+                                this.apply_config_change(next, cx);
+                            },
+                        )
+                        .into_any_element(),
+                        segmented_option(
+                            "order-down-top",
+                            "\u{2193} Download",
+                            cfg.speed_order == SpeedRowOrder::DownloadTop,
+                            cx,
+                            |this, cx| {
+                                let mut next = this.config.clone();
+                                next.speed_order = SpeedRowOrder::DownloadTop;
+                                this.apply_config_change(next, cx);
+                            },
+                        )
+                        .into_any_element(),
+                    ]),
+                )
+                .into_any_element(),
+                grouped_row(
+                    compact,
+                    true,
+                    "Layout Mode",
+                    "Arrange metrics on one line or two compact rows",
+                    segmented_group(vec![
+                        segmented_option(
+                            "layout-two",
+                            "Two-Line",
+                            cfg.layout == WidgetLayout::CompactTwoLine,
+                            cx,
+                            |this, cx| {
+                                let mut next = this.config.clone();
+                                next.layout = WidgetLayout::CompactTwoLine;
+                                this.apply_config_change(next, cx);
+                            },
+                        )
+                        .into_any_element(),
+                        segmented_option(
+                            "layout-one",
+                            "Single-Line",
+                            cfg.layout == WidgetLayout::SingleLine,
+                            cx,
+                            |this, cx| {
+                                let mut next = this.config.clone();
+                                next.layout = WidgetLayout::SingleLine;
+                                this.apply_config_change(next, cx);
+                            },
+                        )
+                        .into_any_element(),
+                    ]),
+                )
+                .into_any_element(),
+                grouped_row(
+                    compact,
+                    true,
+                    "Font Family",
+                    "Select Windows UI sans-serif or monospace digits",
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACE_1))
+                        .child(font_family_btn("ff-segoe", TaskbarFont::SegoeUi, cfg.font_family, cx))
+                        .child(font_family_btn(
+                            "ff-bahn",
+                            TaskbarFont::Bahnschrift,
+                            cfg.font_family,
+                            cx,
+                        ))
+                        .child(font_family_btn(
+                            "ff-consolas",
+                            TaskbarFont::Consolas,
+                            cfg.font_family,
+                            cx,
+                        ))
+                        .child(font_family_btn(
+                            "ff-cascadia",
+                            TaskbarFont::CascadiaMono,
+                            cfg.font_family,
+                            cx,
+                        )),
+                )
+                .into_any_element(),
+                grouped_row(
+                    compact,
+                    true,
+                    "Font Weight",
+                    "Stroke weight used in the taskbar pill",
+                    segmented_group(vec![
+                        font_weight_btn("fw-light", TaskbarFontWeight::Light, cfg.font_weight, cx)
+                            .into_any_element(),
+                        font_weight_btn(
+                            "fw-regular",
+                            TaskbarFontWeight::Regular,
+                            cfg.font_weight,
+                            cx,
+                        )
+                        .into_any_element(),
+                        font_weight_btn("fw-medium", TaskbarFontWeight::Medium, cfg.font_weight, cx)
+                            .into_any_element(),
+                        font_weight_btn(
+                            "fw-semi",
+                            TaskbarFontWeight::Semibold,
+                            cfg.font_weight,
+                            cx,
+                        )
+                        .into_any_element(),
+                        font_weight_btn("fw-bold", TaskbarFontWeight::Bold, cfg.font_weight, cx)
+                            .into_any_element(),
+                    ]),
+                )
+                .into_any_element(),
+                grouped_row(
+                    compact,
+                    true,
+                    "Font Size",
+                    "Base text height scaled by monitor DPI",
+                    segmented_group(vec![
+                        font_size_btn("fs-10", 10, cfg.font_size_px, cx).into_any_element(),
+                        font_size_btn("fs-11", 11, cfg.font_size_px, cx).into_any_element(),
+                        font_size_btn("fs-12", 12, cfg.font_size_px, cx).into_any_element(),
+                        font_size_btn("fs-13", 13, cfg.font_size_px, cx).into_any_element(),
+                        font_size_btn("fs-14", 14, cfg.font_size_px, cx).into_any_element(),
+                    ]),
+                )
+                .into_any_element(),
+                grouped_row(
+                    compact,
+                    true,
+                    "Speed Unit",
+                    "Display throughput in bytes/s or bits/s",
+                    segmented_group(vec![
+                        segmented_option(
+                            "unit-bytes",
+                            "B/s",
+                            cfg.rate_unit == RateUnit::BytesPerSec,
+                            cx,
+                            |this, cx| {
+                                let mut next = this.config.clone();
+                                next.rate_unit = RateUnit::BytesPerSec;
+                                this.apply_config_change(next, cx);
+                            },
+                        )
+                        .into_any_element(),
+                        segmented_option(
+                            "unit-bits",
+                            "bps",
+                            cfg.rate_unit == RateUnit::BitsPerSec,
+                            cx,
+                            |this, cx| {
+                                let mut next = this.config.clone();
+                                next.rate_unit = RateUnit::BitsPerSec;
+                                this.apply_config_change(next, cx);
+                            },
+                        )
+                        .into_any_element(),
+                    ]),
+                )
+                .into_any_element(),
+                grouped_row(
+                    compact,
+                    true,
+                    "Background Opacity",
+                    "Frosted pill translucency on the Windows taskbar",
+                    segmented_group(vec![
+                        opacity_btn("op-0", 0, cfg.background_opacity, cx).into_any_element(),
+                        opacity_btn("op-35", 35, cfg.background_opacity, cx).into_any_element(),
+                        opacity_btn("op-65", 65, cfg.background_opacity, cx).into_any_element(),
+                        opacity_btn("op-82", 82, cfg.background_opacity, cx).into_any_element(),
+                        opacity_btn("op-100", 100, cfg.background_opacity, cx).into_any_element(),
+                    ]),
+                )
+                .into_any_element(),
+            ],
+        );
+
+        // 3. Telemetry group (per-app tracking + adapter + cadence)
         let adapters = &self.live.adapters;
         let mut all_nic_chips: Vec<AnyElement> = Vec::with_capacity(adapters.len() + 1);
         all_nic_chips.push(
@@ -1053,7 +1476,6 @@ impl NetFlashDashboard {
                 .is_some_and(|s| s.eq_ignore_ascii_case(&nic_name));
             all_nic_chips.push(adapter_select_chip(idx, nic_name, is_selected, cx));
         }
-
         let per_row = if compact { 3 } else { 4 };
         let mut nic_rows: Vec<AnyElement> = Vec::new();
         let mut current_row: Vec<AnyElement> = Vec::with_capacity(per_row);
@@ -1066,7 +1488,7 @@ impl NetFlashDashboard {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_2()
+                        .gap(px(theme::SPACE_2))
                         .children(current_row)
                         .into_any_element(),
                 );
@@ -1080,627 +1502,304 @@ impl NetFlashDashboard {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .gap(px(theme::SPACE_2))
                     .children(current_row)
                     .into_any_element(),
             );
         }
 
+        let telemetry_group = settings_group_card(
+            "Telemetry",
+            "Adapter selection, polling cadence, and app attribution",
+            vec![
+                grouped_row(
+                    compact,
+                    false,
+                    "Polling Interval",
+                    "Controls taskbar updates and 1-hour ring resolution",
+                    segmented_group(vec![
+                        segmented_option(
+                            "poll-500",
+                            "500ms",
+                            cfg.poll_interval_ms == 500,
+                            cx,
+                            |this, cx| {
+                                let mut next = this.config.clone();
+                                next.poll_interval_ms = 500;
+                                this.apply_config_change(next, cx);
+                            },
+                        )
+                        .into_any_element(),
+                        segmented_option(
+                            "poll-1000",
+                            "1s",
+                            cfg.poll_interval_ms == 1000,
+                            cx,
+                            |this, cx| {
+                                let mut next = this.config.clone();
+                                next.poll_interval_ms = 1000;
+                                this.apply_config_change(next, cx);
+                            },
+                        )
+                        .into_any_element(),
+                        segmented_option(
+                            "poll-2000",
+                            "2s",
+                            cfg.poll_interval_ms == 2000,
+                            cx,
+                            |this, cx| {
+                                let mut next = this.config.clone();
+                                next.poll_interval_ms = 2000;
+                                this.apply_config_change(next, cx);
+                            },
+                        )
+                        .into_any_element(),
+                    ]),
+                )
+                .into_any_element(),
+                div()
+                    .w_full()
+                    .py(px(theme::SPACE_3))
+                    .border_t_1()
+                    .border_color(theme::hairline_border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::SPACE_2))
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_BODY))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::color(theme::TEXT_PRIMARY))
+                            .child("Monitored Network Interface"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(theme::SPACE_2))
+                            .children(nic_rows),
+                    )
+                    .into_any_element(),
+                grouped_toggle_row(
+                    "set-track-apps",
+                    true,
+                    "Track Per-App Network Usage",
+                    "Attribute traffic by app for History and Hover Flyout",
+                    cfg.track_app_usage,
+                    cx,
+                    |this, cx| {
+                        let mut next = this.config.clone();
+                        next.track_app_usage = !next.track_app_usage;
+                        this.apply_config_change(next, cx);
+                    },
+                )
+                .into_any_element(),
+                exact_tracking_setting_row(
+                    cfg.exact_app_tracking,
+                    self.live.app_tracking_mode,
+                    cx,
+                )
+                .into_any_element(),
+                grouped_row(
+                    compact,
+                    true,
+                    "Daily Data Usage Budget",
+                    "Show a daily threshold bar on Overview and the flyout",
+                    segmented_group(vec![
+                        budget_btn("bud-0", 0, cfg.daily_budget_gb, cx).into_any_element(),
+                        budget_btn("bud-5", 5, cfg.daily_budget_gb, cx).into_any_element(),
+                        budget_btn("bud-10", 10, cfg.daily_budget_gb, cx).into_any_element(),
+                        budget_btn("bud-25", 25, cfg.daily_budget_gb, cx).into_any_element(),
+                        budget_btn("bud-50", 50, cfg.daily_budget_gb, cx).into_any_element(),
+                    ]),
+                )
+                .into_any_element(),
+                grouped_row(
+                    compact,
+                    true,
+                    "Reset Application History",
+                    "Clear saved per-app byte totals from app_history.jsonl",
+                    div()
+                        .id("reset-app-history-btn")
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(theme::color_alpha(theme::STATUS_CRIT, 24))
+                        .border_1()
+                        .border_color(theme::color_alpha(theme::STATUS_CRIT, 95))
+                        .text_size(px(theme::TEXT_SECONDARY_PX))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::color(theme::TEXT_PRIMARY))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::color_alpha(theme::STATUS_CRIT, 42)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reset_app_history(cx);
+                        }))
+                        .child("Clear App History"),
+                )
+                .into_any_element(),
+            ],
+        );
+
+        // 4. Startup group (+ one-time Part 8 legacy AppData notice if applicable)
+        let mut startup_rows: Vec<AnyElement> = Vec::with_capacity(2);
+        if self.running_from_legacy_appdata && !self.legacy_appdata_note_dismissed {
+            startup_rows.push(
+                div()
+                    .w_full()
+                    .mb(px(theme::SPACE_2))
+                    .p(px(theme::SPACE_3))
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(theme::color_alpha(theme::ACCENT_AMBER, 20))
+                    .border_1()
+                    .border_color(theme::color_alpha(theme::ACCENT_AMBER, 90))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(theme::SPACE_3))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(theme::TEXT_SECONDARY_PX))
+                            .text_color(theme::color(theme::TEXT_PRIMARY))
+                            .child("NetFlash now runs from the folder you put it in. Run the exe from where you want to keep it and the old copy will be cleaned up."),
+                    )
+                    .child(
+                        div()
+                            .id("dismiss-legacy-note")
+                            .flex_shrink_0()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(theme::RADIUS_CONTROL))
+                            .text_size(px(theme::TEXT_CAPTION))
+                            .text_color(theme::color(theme::TEXT_SECONDARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::color(theme::BG_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.legacy_appdata_note_dismissed = true;
+                                cx.notify();
+                            }))
+                            .child("Dismiss"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        startup_rows.push(
+            grouped_toggle_row(
+                "set-startup",
+                false,
+                "Launch Automatically at Windows Sign-In",
+                "Run the background daemon using this executable's path",
+                cfg.launch_at_startup,
+                cx,
+                |this, cx| {
+                    let mut next = this.config.clone();
+                    next.launch_at_startup = !next.launch_at_startup;
+                    this.apply_config_change(next, cx);
+                },
+            )
+            .into_any_element(),
+        );
+        let startup_group = settings_group_card(
+            "Startup",
+            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            startup_rows,
+        );
+
         let col = div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(if compact { px(16.0) } else { px(20.0) })
-            .child(panel(
-                "NetFlash App UI Theme",
-                Some(SharedString::from(format!(
-                    "Dark, OLED Black & Light \u{2022} {}",
-                    cfg.dashboard_theme.label()
-                ))),
-                option_row(
-                    compact,
-                    "Dashboard Window & Cards Theme",
-                    "Switch the entire NetFlash dashboard window between Obsidian Dark, OLED Black, Midnight Slate, and Light modes",
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .child(segmented_option(
-                                    "dash-theme-obsidian",
-                                    DashboardTheme::ObsidianDark.label(),
-                                    cfg.dashboard_theme == DashboardTheme::ObsidianDark,
-                                    cx,
-                                    |this, cx| {
-                                        let mut next = this.config.clone();
-                                        next.dashboard_theme = DashboardTheme::ObsidianDark;
-                                        this.apply_config_change(next, cx);
-                                    },
-                                ))
-                                .child(segmented_option(
-                                    "dash-theme-oled",
-                                    DashboardTheme::OledBlack.label(),
-                                    cfg.dashboard_theme == DashboardTheme::OledBlack,
-                                    cx,
-                                    |this, cx| {
-                                        let mut next = this.config.clone();
-                                        next.dashboard_theme = DashboardTheme::OledBlack;
-                                        this.apply_config_change(next, cx);
-                                    },
-                                ))
-                                .child(segmented_option(
-                                    "dash-theme-midnight",
-                                    DashboardTheme::MidnightSlate.label(),
-                                    cfg.dashboard_theme == DashboardTheme::MidnightSlate,
-                                    cx,
-                                    |this, cx| {
-                                        let mut next = this.config.clone();
-                                        next.dashboard_theme = DashboardTheme::MidnightSlate;
-                                        this.apply_config_change(next, cx);
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .child(segmented_option(
-                                    "dash-theme-daylight",
-                                    DashboardTheme::DaylightLight.label(),
-                                    cfg.dashboard_theme == DashboardTheme::DaylightLight,
-                                    cx,
-                                    |this, cx| {
-                                        let mut next = this.config.clone();
-                                        next.dashboard_theme = DashboardTheme::DaylightLight;
-                                        this.apply_config_change(next, cx);
-                                    },
-                                ))
-                                .child(segmented_option(
-                                    "dash-theme-paper",
-                                    DashboardTheme::PaperWarm.label(),
-                                    cfg.dashboard_theme == DashboardTheme::PaperWarm,
-                                    cx,
-                                    |this, cx| {
-                                        let mut next = this.config.clone();
-                                        next.dashboard_theme = DashboardTheme::PaperWarm;
-                                        this.apply_config_change(next, cx);
-                                    },
-                                )),
-                        ),
-                ),
-            ))
-            .child(panel(
-                "Taskbar Speed Widget",
-                Some(SharedString::from("Live-synced via Named Pipe")),
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(render_taskbar_pill_preview(cfg, &self.live.sample))
-                    .child(toggle_setting_row(
-                        "set-show-widget",
-                        "Show Taskbar Speed Widget",
-                        "Display the native DPI-aware overlay next to the Windows system tray",
-                        cfg.show_taskbar_widget,
-                        cx,
-                        |this, cx| {
-                            let mut next = this.config.clone();
-                            next.show_taskbar_widget = !next.show_taskbar_widget;
-                            this.apply_config_change(next, cx);
-                        },
-                    ))
-                    .child(toggle_setting_row(
-                        "set-show-net",
-                        "Show Network Speed",
-                        "Include real-time upload and download throughput in the taskbar pill",
-                        cfg.show_network,
-                        cx,
-                        |this, cx| {
-                            let mut next = this.config.clone();
-                            next.show_network = !next.show_network;
-                            this.apply_config_change(next, cx);
-                        },
-                    ))
-                    .child(toggle_setting_row(
-                        "set-show-cpu",
-                        "Show CPU % in Taskbar",
-                        "Append processor utilization segment beside network speed",
-                        cfg.show_cpu,
-                        cx,
-                        |this, cx| {
-                            let mut next = this.config.clone();
-                            next.show_cpu = !next.show_cpu;
-                            this.apply_config_change(next, cx);
-                        },
-                    ))
-                    .child(toggle_setting_row(
-                        "set-show-ram",
-                        "Show RAM % in Taskbar",
-                        "Append physical memory utilization segment beside network speed",
-                        cfg.show_ram,
-                        cx,
-                        |this, cx| {
-                            let mut next = this.config.clone();
-                            next.show_ram = !next.show_ram;
-                            this.apply_config_change(next, cx);
-                        },
-                    ))
-                    .child(toggle_setting_row(
-                        "set-hover-flyout",
-                        "Show Taskbar Hover Summary Flyout",
-                        "Show today totals, CPU/RAM vitals, and top network apps on hover (0 MB when closed)",
-                        cfg.show_hover_flyout,
-                        cx,
-                        |this, cx| {
-                            let mut next = this.config.clone();
-                            next.show_hover_flyout = !next.show_hover_flyout;
-                            this.apply_config_change(next, cx);
-                        },
-                    ))
-                    .child(toggle_setting_row(
-                        "set-autohide",
-                        "Auto-Hide in Fullscreen Apps",
-                        "Hide the taskbar overlay automatically during fullscreen games or video",
-                        cfg.auto_hide_fullscreen,
-                        cx,
-                        |this, cx| {
-                            let mut next = this.config.clone();
-                            next.auto_hide_fullscreen = !next.auto_hide_fullscreen;
-                            this.apply_config_change(next, cx);
-                        },
-                    ))
-                    .child(option_row(
-                        compact,
-                        "Speed Row Order",
-                        "Place Upload above Download or Download above Upload",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(segmented_option(
-                                "order-up-top",
-                                "\u{2191} Upload Top",
-                                cfg.speed_order == SpeedRowOrder::UploadTop,
-                                cx,
-                                |this, cx| {
-                                    let mut next = this.config.clone();
-                                    next.speed_order = SpeedRowOrder::UploadTop;
-                                    this.apply_config_change(next, cx);
-                                },
-                            ))
-                            .child(segmented_option(
-                                "order-down-top",
-                                "\u{2193} Download Top",
-                                cfg.speed_order == SpeedRowOrder::DownloadTop,
-                                cx,
-                                |this, cx| {
-                                    let mut next = this.config.clone();
-                                    next.speed_order = SpeedRowOrder::DownloadTop;
-                                    this.apply_config_change(next, cx);
-                                },
-                            )),
-                    ))
-                    .child(option_row(
-                        compact,
-                        "Taskbar & Hover Summary Theme",
-                        "Choose the color theme for both the taskbar speed pill and hover summary flyout",
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_start()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(segmented_option(
-                                        "style-mono",
-                                        WidgetColorStyle::CleanMonochrome.label(),
-                                        cfg.color_style == WidgetColorStyle::CleanMonochrome,
-                                        cx,
-                                        |this, cx| {
-                                            let mut next = this.config.clone();
-                                            next.color_style = WidgetColorStyle::CleanMonochrome;
-                                            this.apply_config_change(next, cx);
-                                        },
-                                    ))
-                                    .child(segmented_option(
-                                        "style-accent",
-                                        WidgetColorStyle::SubtleAccent.label(),
-                                        cfg.color_style == WidgetColorStyle::SubtleAccent,
-                                        cx,
-                                        |this, cx| {
-                                            let mut next = this.config.clone();
-                                            next.color_style = WidgetColorStyle::SubtleAccent;
-                                            this.apply_config_change(next, cx);
-                                        },
-                                    ))
-                                    .child(segmented_option(
-                                        "style-oled",
-                                        WidgetColorStyle::OledBlack.label(),
-                                        cfg.color_style == WidgetColorStyle::OledBlack,
-                                        cx,
-                                        |this, cx| {
-                                            let mut next = this.config.clone();
-                                            next.color_style = WidgetColorStyle::OledBlack;
-                                            this.apply_config_change(next, cx);
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(segmented_option(
-                                        "style-ocean",
-                                        WidgetColorStyle::OceanBreeze.label(),
-                                        cfg.color_style == WidgetColorStyle::OceanBreeze,
-                                        cx,
-                                        |this, cx| {
-                                            let mut next = this.config.clone();
-                                            next.color_style = WidgetColorStyle::OceanBreeze;
-                                            this.apply_config_change(next, cx);
-                                        },
-                                    ))
-                                    .child(segmented_option(
-                                        "style-frosted",
-                                        WidgetColorStyle::FrostedLight.label(),
-                                        cfg.color_style == WidgetColorStyle::FrostedLight,
-                                        cx,
-                                        |this, cx| {
-                                            let mut next = this.config.clone();
-                                            next.color_style = WidgetColorStyle::FrostedLight;
-                                            this.apply_config_change(next, cx);
-                                        },
-                                    )),
-                            ),
-                    ))
-                    .child(option_row(
-                        compact,
-                        "Layout Mode",
-                        "Arrange network and resource metrics across one or two rows",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(segmented_option(
-                                "layout-two",
-                                "Compact Two-Line",
-                                cfg.layout == WidgetLayout::CompactTwoLine,
-                                cx,
-                                |this, cx| {
-                                    let mut next = this.config.clone();
-                                    next.layout = WidgetLayout::CompactTwoLine;
-                                    this.apply_config_change(next, cx);
-                                },
-                            ))
-                            .child(segmented_option(
-                                "layout-one",
-                                "Single-Line",
-                                cfg.layout == WidgetLayout::SingleLine,
-                                cx,
-                                |this, cx| {
-                                    let mut next = this.config.clone();
-                                    next.layout = WidgetLayout::SingleLine;
-                                    this.apply_config_change(next, cx);
-                                },
-                            )),
-                    ))
-                    .child(option_row(
-                        compact,
-                        "Font Family",
-                        "Select Windows UI sans-serif, compact variable, or monospace digits",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(font_family_btn(
-                                "ff-segoe",
-                                TaskbarFont::SegoeUi,
-                                cfg.font_family,
-                                cx,
-                            ))
-                            .child(font_family_btn(
-                                "ff-bahn",
-                                TaskbarFont::Bahnschrift,
-                                cfg.font_family,
-                                cx,
-                            ))
-                            .child(font_family_btn(
-                                "ff-consolas",
-                                TaskbarFont::Consolas,
-                                cfg.font_family,
-                                cx,
-                            ))
-                            .child(font_family_btn(
-                                "ff-cascadia",
-                                TaskbarFont::CascadiaMono,
-                                cfg.font_family,
-                                cx,
-                            )),
-                    ))
-                    .child(option_row(
-                        compact,
-                        "Font Weight",
-                        "Control stroke thickness in the taskbar pill (Regular recommended)",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(font_weight_btn(
-                                "fw-light",
-                                TaskbarFontWeight::Light,
-                                cfg.font_weight,
-                                cx,
-                            ))
-                            .child(font_weight_btn(
-                                "fw-regular",
-                                TaskbarFontWeight::Regular,
-                                cfg.font_weight,
-                                cx,
-                            ))
-                            .child(font_weight_btn(
-                                "fw-medium",
-                                TaskbarFontWeight::Medium,
-                                cfg.font_weight,
-                                cx,
-                            ))
-                            .child(font_weight_btn(
-                                "fw-semi",
-                                TaskbarFontWeight::Semibold,
-                                cfg.font_weight,
-                                cx,
-                            ))
-                            .child(font_weight_btn(
-                                "fw-bold",
-                                TaskbarFontWeight::Bold,
-                                cfg.font_weight,
-                                cx,
-                            )),
-                    ))
-                    .child(option_row(
-                        compact,
-                        "Font Size",
-                        "Base font height scaled automatically by monitor DPI",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(font_size_btn("fs-10", 10, cfg.font_size_px, cx))
-                            .child(font_size_btn("fs-11", 11, cfg.font_size_px, cx))
-                            .child(font_size_btn("fs-12", 12, cfg.font_size_px, cx))
-                            .child(font_size_btn("fs-13", 13, cfg.font_size_px, cx))
-                            .child(font_size_btn("fs-14", 14, cfg.font_size_px, cx)),
-                    ))
-                    .child(option_row(
-                        compact,
-                        "Speed Unit Format",
-                        "Choose bytes per second or bits per second scaling",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(segmented_option(
-                                "unit-bytes",
-                                "B/s \u{2013} GB/s",
-                                cfg.rate_unit == RateUnit::BytesPerSec,
-                                cx,
-                                |this, cx| {
-                                    let mut next = this.config.clone();
-                                    next.rate_unit = RateUnit::BytesPerSec;
-                                    this.apply_config_change(next, cx);
-                                },
-                            ))
-                            .child(segmented_option(
-                                "unit-bits",
-                                "bps \u{2013} Gbps",
-                                cfg.rate_unit == RateUnit::BitsPerSec,
-                                cx,
-                                |this, cx| {
-                                    let mut next = this.config.clone();
-                                    next.rate_unit = RateUnit::BitsPerSec;
-                                    this.apply_config_change(next, cx);
-                                },
-                            )),
-                    ))
-                    .child(option_row(
-                        compact,
-                        "Background Opacity",
-                        "Adjust frosted pill surface translucency on the Windows taskbar",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(opacity_btn("op-0", 0, cfg.background_opacity, cx))
-                            .child(opacity_btn("op-35", 35, cfg.background_opacity, cx))
-                            .child(opacity_btn("op-65", 65, cfg.background_opacity, cx))
-                            .child(opacity_btn("op-82", 82, cfg.background_opacity, cx))
-                            .child(opacity_btn("op-100", 100, cfg.background_opacity, cx)),
-                    )),
-            ))
-            .child(panel(
-                "Per-App Tracking & Data Budget",
-                Some(SharedString::from("Disable to eliminate socket polling")),
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(toggle_setting_row(
-                        "set-track-apps",
-                        "Track Per-App Network Usage",
-                        "Attributes traffic across active applications for History and Hover Flyout (turn off for minimum CPU/RAM)",
-                        cfg.track_app_usage,
-                        cx,
-                        |this, cx| {
-                            let mut next = this.config.clone();
-                            next.track_app_usage = !next.track_app_usage;
-                            this.apply_config_change(next, cx);
-                        },
-                    ))
-                    .child(exact_tracking_setting_row(
-                        cfg.exact_app_tracking,
-                        self.live.app_tracking_mode,
-                        cx,
-                    ))
-                    .child(option_row(
-                        compact,
-                        "Daily Data Usage Budget",
-                        "Show a daily progress bar in Overview and the taskbar hover summary",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(budget_btn("bud-0", 0, cfg.daily_budget_gb, cx))
-                            .child(budget_btn("bud-5", 5, cfg.daily_budget_gb, cx))
-                            .child(budget_btn("bud-10", 10, cfg.daily_budget_gb, cx))
-                            .child(budget_btn("bud-25", 25, cfg.daily_budget_gb, cx))
-                            .child(budget_btn("bud-50", 50, cfg.daily_budget_gb, cx)),
-                    ))
-                    .child(option_row(
-                        compact,
-                        "Reset Application History",
-                        "Clear all stored per-application usage totals in app_history.jsonl",
-                        div()
-                            .id("reset-app-history-btn")
-                            .px_3()
-                            .py_1p5()
-                            .rounded_lg()
-                            .bg(theme::color_alpha(theme::STATUS_CRIT, 26))
-                            .border_1()
-                            .border_color(theme::color_alpha(theme::STATUS_CRIT, 100))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::color(theme::TEXT_PRIMARY))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::color_alpha(theme::STATUS_CRIT, 45)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reset_app_history(cx);
-                            }))
-                            .child("Clear App History"),
-                    )),
-            ))
-            .child(panel(
-                "Telemetry & Adapter Selection",
-                Some(SharedString::from("Zero-allocation Win32 polling")),
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(option_row(
-                        compact,
-                        "Polling Interval",
-                        "Controls both taskbar widget updates and 1-hour ring cadence",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(segmented_option(
-                                "poll-500",
-                                "500ms",
-                                cfg.poll_interval_ms == 500,
-                                cx,
-                                |this, cx| {
-                                    let mut next = this.config.clone();
-                                    next.poll_interval_ms = 500;
-                                    this.apply_config_change(next, cx);
-                                },
-                            ))
-                            .child(segmented_option(
-                                "poll-1000",
-                                "1s",
-                                cfg.poll_interval_ms == 1000,
-                                cx,
-                                |this, cx| {
-                                    let mut next = this.config.clone();
-                                    next.poll_interval_ms = 1000;
-                                    this.apply_config_change(next, cx);
-                                },
-                            ))
-                            .child(segmented_option(
-                                "poll-2000",
-                                "2s",
-                                cfg.poll_interval_ms == 2000,
-                                cx,
-                                |this, cx| {
-                                    let mut next = this.config.clone();
-                                    next.poll_interval_ms = 2000;
-                                    this.apply_config_change(next, cx);
-                                },
-                            )),
-                    ))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .p_3()
-                            .rounded_lg()
-                            .bg(theme::color(theme::BG_SURFACE))
-                            .border_1()
-                            .border_color(theme::color(theme::BORDER_SUBTLE))
-                            .flex()
-                            .flex_col()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::color(theme::TEXT_PRIMARY))
-                                    .child("Monitored Network Interface"),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .children(nic_rows),
-                            ),
-                    ),
-            ))
-            .child(panel(
-                "System Startup",
-                Some(SharedString::from(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run")),
-                toggle_setting_row(
-                    "set-startup",
-                    "Launch Automatically at Windows Sign-In",
-                    "Start the silent NetFlash background service automatically after login",
-                    cfg.launch_at_startup,
-                    cx,
-                    |this, cx| {
-                        let mut next = this.config.clone();
-                        next.launch_at_startup = !next.launch_at_startup;
-                        this.apply_config_change(next, cx);
-                    },
-                ),
-            ))
+            .gap(px(if compact { theme::SPACE_4 } else { 20.0 }))
+            .child(appearance_group)
+            .child(taskbar_group)
+            .child(telemetry_group)
+            .child(startup_group)
             .child(self.render_updates_section(compact, cx))
             .child(self.render_remove_section(compact, cx));
 
-        scroll_page("settings-scroll", compact, col)
+        let main_scroll = scroll_page(
+            "settings-scroll",
+            compact,
+            Some(&self.settings_scroll),
+            col,
+        );
+
+        if !show_index {
+            return main_scroll.into_any_element();
+        }
+
+        let section_links: [(&'static str, &'static str, f32); 6] = [
+            ("idx-appearance", "Appearance", 0.0),
+            ("idx-taskbar", "Taskbar widget", 220.0),
+            ("idx-telemetry", "Telemetry", 1020.0),
+            ("idx-startup", "Startup", 1420.0),
+            ("idx-updates", "Updates & Versions", 1560.0),
+            ("idx-remove", "Remove NetFlash", f32::MAX),
+        ];
+
+        let mut index_items: Vec<AnyElement> = Vec::with_capacity(section_links.len());
+        for (id, label, offset_y) in section_links {
+            index_items.push(
+                div()
+                    .id(id)
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .text_size(px(theme::TEXT_SECONDARY_PX))
+                    .text_color(theme::color(theme::TEXT_SECONDARY))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(theme::color(theme::BG_SURFACE))
+                            .text_color(theme::color(theme::TEXT_PRIMARY))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if offset_y == f32::MAX {
+                            this.settings_scroll.scroll_to_bottom();
+                        } else {
+                            this.settings_scroll.set_offset(point(px(0.0), px(-offset_y)));
+                        }
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .child(
+                div()
+                    .w(px(184.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .p(px(theme::SPACE_4))
+                    .border_r_1()
+                    .border_color(theme::hairline_border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::SPACE_1))
+                    .child(
+                        div()
+                            .px_3()
+                            .pb(px(theme::SPACE_2))
+                            .text_size(px(theme::TEXT_CAPTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::color(theme::TEXT_MUTED))
+                            .child("SECTIONS"),
+                    )
+                    .children(index_items),
+            )
+            .child(main_scroll)
+            .into_any_element()
     }
 
     fn render_updates_section(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -1712,7 +1811,7 @@ impl NetFlashDashboard {
 
         let (status_label, status_color) = match &self.update_status {
             updater::UpdateStatus::Idle => (
-                "Automatic update nagging is off; check manually anytime".to_string(),
+                "Check manually anytime; no automatic nags".to_string(),
                 theme::TEXT_MUTED,
             ),
             updater::UpdateStatus::Checking => (
@@ -1723,12 +1822,11 @@ impl NetFlashDashboard {
                 format!("Up to date on v{}", updater::CURRENT_VERSION),
                 theme::ACCENT_EMERALD,
             ),
-            updater::UpdateStatus::Available(tag) => (
-                format!("Update available: {tag}"),
-                theme::ACCENT_CYAN,
-            ),
+            updater::UpdateStatus::Available(tag) => {
+                (format!("Update available: {tag}"), theme::ACCENT_CYAN)
+            }
             updater::UpdateStatus::Installing(tag) => (
-                format!("Downloading & verifying {tag}..."),
+                format!("Downloading and verifying {tag}..."),
                 theme::ACCENT_AMBER,
             ),
             updater::UpdateStatus::Error(err) => (format!("Update error: {err}"), theme::STATUS_CRIT),
@@ -1743,11 +1841,9 @@ impl NetFlashDashboard {
                     .flex_shrink_0()
                     .px_1p5()
                     .py_0p5()
-                    .rounded_md()
+                    .rounded(px(theme::RADIUS_CONTROL))
                     .bg(theme::color_alpha(theme::ACCENT_AMBER, 24))
-                    .border_1()
-                    .border_color(theme::color_alpha(theme::ACCENT_AMBER, 85))
-                    .text_xs()
+                    .text_size(px(theme::TEXT_CAPTION))
                     .text_color(theme::color(theme::ACCENT_AMBER))
                     .child("Pre-release")
             });
@@ -1757,9 +1853,9 @@ impl NetFlashDashboard {
                     .flex_shrink_0()
                     .px_2p5()
                     .py_1()
-                    .rounded_md()
+                    .rounded(px(theme::RADIUS_CONTROL))
                     .bg(theme::color(theme::BG_ELEVATED))
-                    .text_xs()
+                    .text_size(px(theme::TEXT_CAPTION))
                     .text_color(theme::color(theme::TEXT_MUTED))
                     .child("Unavailable")
                     .into_any_element()
@@ -1768,11 +1864,9 @@ impl NetFlashDashboard {
                     .flex_shrink_0()
                     .px_2p5()
                     .py_1()
-                    .rounded_md()
-                    .bg(theme::color_alpha(theme::ACCENT_EMERALD, 26))
-                    .border_1()
-                    .border_color(theme::color_alpha(theme::ACCENT_EMERALD, 90))
-                    .text_xs()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(theme::color_alpha(theme::ACCENT_EMERALD, 24))
+                    .text_size(px(theme::TEXT_CAPTION))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::color(theme::ACCENT_EMERALD))
                     .child("Current")
@@ -1790,17 +1884,17 @@ impl NetFlashDashboard {
                     .flex_shrink_0()
                     .px_3()
                     .py_1()
-                    .rounded_md()
-                    .bg(theme::color_alpha(accent, 26))
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(theme::color_alpha(accent, 24))
                     .border_1()
-                    .border_color(theme::color_alpha(accent, 100))
-                    .text_xs()
+                    .border_color(theme::color_alpha(accent, 95))
+                    .text_size(px(theme::TEXT_CAPTION))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::color(theme::TEXT_PRIMARY));
                 if !busy {
                     btn = btn
                         .cursor_pointer()
-                        .hover(move |s| s.bg(theme::color_alpha(accent, 44)))
+                        .hover(move |s| s.bg(theme::color_alpha(accent, 42)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if is_downgrade {
                                 this.pending_downgrade = Some(rel_clone.clone());
@@ -1817,15 +1911,15 @@ impl NetFlashDashboard {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
+                    .px_2()
+                    .py_2p5()
                     .border_t_1()
-                    .border_color(theme::color(theme::BORDER_SUBTLE))
+                    .border_color(theme::hairline_border())
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap(px(theme::SPACE_3))
                     .child(
                         div()
                             .flex_1()
@@ -1836,14 +1930,14 @@ impl NetFlashDashboard {
                             .gap_2p5()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(theme::TEXT_BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::color(theme::TEXT_PRIMARY))
                                     .child(rel.tag_name.clone()),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(theme::TEXT_CAPTION))
                                     .text_color(theme::color(theme::TEXT_MUTED))
                                     .child(rel.published_date.clone()),
                             )
@@ -1854,49 +1948,106 @@ impl NetFlashDashboard {
             );
         }
 
-        let downgrade_confirm_el = if let Some(ref target) = self.pending_downgrade {
+        let mut check_btn = div()
+            .id("check-updates-btn")
+            .px_3()
+            .py_1p5()
+            .rounded(px(theme::RADIUS_CONTROL))
+            .bg(theme::color_alpha(theme::ACCENT_CYAN, 24))
+            .border_1()
+            .border_color(theme::color_alpha(theme::ACCENT_CYAN, 95))
+            .text_size(px(theme::TEXT_SECONDARY_PX))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::color(theme::TEXT_PRIMARY));
+        if !busy {
+            check_btn = check_btn
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::color_alpha(theme::ACCENT_CYAN, 42)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.check_for_updates_async(true, cx);
+                }));
+        }
+        let check_btn = check_btn.child(if matches!(self.update_status, updater::UpdateStatus::Checking) {
+            "Checking..."
+        } else {
+            "Check for updates"
+        });
+
+        let mut rows: Vec<AnyElement> = vec![
+            grouped_row(
+                compact,
+                false,
+                "GitHub Releases (Asitha998/NetFlash)",
+                status_label,
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme::SPACE_2))
+                    .child(div().size_2().rounded_full().bg(theme::color(status_color)))
+                    .child(check_btn),
+            )
+            .into_any_element(),
+            grouped_toggle_row(
+                "set-show-prereleases",
+                true,
+                "Show test / pre-release versions",
+                "Include GitHub pre-releases in the version list",
+                self.config.show_prerelease_updates,
+                cx,
+                |this, cx| {
+                    let mut next = this.config.clone();
+                    next.show_prerelease_updates = !next.show_prerelease_updates;
+                    this.apply_config_change(next, cx);
+                    this.check_for_updates_async(false, cx);
+                },
+            )
+            .into_any_element(),
+        ];
+
+        if let Some(ref target) = self.pending_downgrade {
             let target_clone = target.clone();
-            Some(
+            rows.push(
                 div()
                     .w_full()
-                    .flex_shrink_0()
-                    .p_3()
-                    .rounded_lg()
+                    .mt(px(theme::SPACE_2))
+                    .p(px(theme::SPACE_3))
+                    .rounded(px(theme::RADIUS_CONTROL))
                     .bg(theme::color_alpha(theme::ACCENT_AMBER, 20))
                     .border_1()
-                    .border_color(theme::color_alpha(theme::ACCENT_AMBER, 100))
+                    .border_color(theme::color_alpha(theme::ACCENT_AMBER, 95))
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap(px(theme::SPACE_2))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(theme::TEXT_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::color(theme::ACCENT_AMBER))
                             .child(format!("Confirm downgrade to {}?", target.tag_name)),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(theme::TEXT_SECONDARY_PX))
                             .text_color(theme::color(theme::TEXT_SECONDARY))
-                            .child("Older versions may ignore newer settings. config.toml will be backed up to config.toml.bak before replacing the executable."),
+                            .child("Backs up config.toml to config.toml.bak before replacing the executable."),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2()
+                            .gap(px(theme::SPACE_2))
                             .child(
                                 div()
                                     .id("confirm-downgrade-btn")
                                     .px_3()
                                     .py_1p5()
-                                    .rounded_lg()
+                                    .rounded(px(theme::RADIUS_CONTROL))
                                     .bg(theme::color_alpha(theme::ACCENT_AMBER, 38))
                                     .border_1()
                                     .border_color(theme::color_alpha(theme::ACCENT_AMBER, 120))
-                                    .text_xs()
+                                    .text_size(px(theme::TEXT_SECONDARY_PX))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::color(theme::TEXT_PRIMARY))
                                     .cursor_pointer()
@@ -1911,11 +2062,11 @@ impl NetFlashDashboard {
                                     .id("cancel-downgrade-btn")
                                     .px_3()
                                     .py_1p5()
-                                    .rounded_lg()
+                                    .rounded(px(theme::RADIUS_CONTROL))
                                     .bg(theme::color(theme::BG_SURFACE))
                                     .border_1()
-                                    .border_color(theme::color(theme::BORDER))
-                                    .text_xs()
+                                    .border_color(theme::hairline_border())
+                                    .text_size(px(theme::TEXT_SECONDARY_PX))
                                     .text_color(theme::color(theme::TEXT_SECONDARY))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::color(theme::BG_ELEVATED)))
@@ -1927,147 +2078,56 @@ impl NetFlashDashboard {
                             ),
                     )
                     .into_any_element(),
-            )
-        } else {
-            None
-        };
-
-        let mut check_btn = div()
-            .id("check-updates-btn")
-            .px_3()
-            .py_1p5()
-            .rounded_lg()
-            .bg(theme::color_alpha(theme::ACCENT_CYAN, 26))
-            .border_1()
-            .border_color(theme::color_alpha(theme::ACCENT_CYAN, 100))
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme::color(theme::TEXT_PRIMARY));
-        if !busy {
-            check_btn = check_btn
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::color_alpha(theme::ACCENT_CYAN, 45)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.check_for_updates_async(true, cx);
-                }));
+            );
         }
-        let check_btn = check_btn.child(if matches!(self.update_status, updater::UpdateStatus::Checking) {
-            "Checking..."
+
+        if release_rows.is_empty() {
+            rows.push(
+                div()
+                    .w_full()
+                    .py(px(theme::SPACE_3))
+                    .border_t_1()
+                    .border_color(theme::hairline_border())
+                    .text_size(px(theme::TEXT_SECONDARY_PX))
+                    .text_color(theme::color(theme::TEXT_MUTED))
+                    .child("No releases loaded yet. Click \"Check for updates\" to list recent versions.")
+                    .into_any_element(),
+            );
         } else {
-            "Check for updates"
-        });
+            rows.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .children(release_rows)
+                    .into_any_element(),
+            );
+        }
 
-        let releases_box = if release_rows.is_empty() {
-            div()
-                .w_full()
-                .p_3()
-                .rounded_lg()
-                .bg(theme::color(theme::BG_SURFACE))
-                .border_1()
-                .border_color(theme::color(theme::BORDER_SUBTLE))
-                .text_xs()
-                .text_color(theme::color(theme::TEXT_MUTED))
-                .child("No releases loaded yet. Click \"Check for updates\" to list up to 10 recent GitHub versions.")
-                .into_any_element()
-        } else {
-            div()
-                .w_full()
-                .rounded_lg()
-                .bg(theme::color(theme::BG_SURFACE))
-                .border_1()
-                .border_color(theme::color(theme::BORDER_SUBTLE))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .children(release_rows)
-                .into_any_element()
-        };
-
-        let update_note_el = self.last_update_note.as_ref().map(|note| {
-            let partial_warn = note.contains("Could not update");
-            let accent = if partial_warn {
-                theme::ACCENT_AMBER
-            } else {
-                theme::ACCENT_EMERALD
-            };
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .p_3()
-                .rounded_lg()
-                .bg(theme::color_alpha(accent, 22))
-                .border_1()
-                .border_color(theme::color_alpha(accent, 95))
-                .text_xs()
-                .text_color(theme::color(theme::TEXT_PRIMARY))
-                .child(note.clone())
-                .into_any_element()
-        });
-
-        panel(
+        settings_group_card(
             "Updates & Versions",
-            Some(SharedString::from(format!("Current: v{}", updater::CURRENT_VERSION))),
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .children(update_note_el)
-                .child(option_row(
-                    compact,
-                    "GitHub Releases (Asitha998/NetFlash)",
-                    status_label,
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .size_2()
-                                .rounded_full()
-                                .bg(theme::color(status_color)),
-                        )
-                        .child(check_btn),
-                ))
-                .child(toggle_setting_row(
-                    "set-show-prereleases",
-                    "Show test / pre-release versions",
-                    "Include GitHub pre-release builds when listing versions",
-                    self.config.show_prerelease_updates,
-                    cx,
-                    |this, cx| {
-                        let mut next = this.config.clone();
-                        next.show_prerelease_updates = !next.show_prerelease_updates;
-                        this.apply_config_change(next, cx);
-                        this.check_for_updates_async(false, cx);
-                    },
-                ))
-                .children(downgrade_confirm_el)
-                .child(releases_box),
+            format!("Current: v{} \u{2022} Updates only this executable", updater::CURRENT_VERSION),
+            rows,
         )
         .into_any_element()
     }
 
     fn render_remove_section(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
-        let mut inner = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(option_row(
+        let mut children: Vec<AnyElement> = vec![
+            grouped_row(
                 compact,
+                false,
                 "Remove NetFlash from This PC",
-                "Stop the background daemon, remove startup registration, and delete NetFlash executables",
+                "Remove startup entry, stop daemon, and delete this executable",
                 div()
                     .id("expand-remove-btn")
                     .px_3()
                     .py_1p5()
-                    .rounded_lg()
+                    .rounded(px(theme::RADIUS_CONTROL))
                     .bg(theme::color_alpha(theme::STATUS_CRIT, 26))
                     .border_1()
                     .border_color(theme::color_alpha(theme::STATUS_CRIT, 100))
-                    .text_xs()
+                    .text_size(px(theme::TEXT_SECONDARY_PX))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::color(theme::TEXT_PRIMARY))
                     .cursor_pointer()
@@ -2077,22 +2137,28 @@ impl NetFlashDashboard {
                         cx.notify();
                     }))
                     .child("Remove NetFlash..."),
-            ));
+            )
+            .into_any_element(),
+        ];
 
         if self.show_uninstall_confirm {
             let delete_checked = self.uninstall_delete_data;
             let busy = self.uninstall_in_progress
                 || matches!(self.update_status, updater::UpdateStatus::Installing(_));
 
+            let exe_display = std::env::current_exe()
+                .map(|p| config::strip_verbatim_path(&p))
+                .unwrap_or_else(|_| "netflash.exe".to_string());
+
             let mut confirm_btn = div()
                 .id("confirm-remove-btn")
                 .px_3()
                 .py_1p5()
-                .rounded_lg()
+                .rounded(px(theme::RADIUS_CONTROL))
                 .bg(theme::color_alpha(theme::STATUS_CRIT, 42))
                 .border_1()
                 .border_color(theme::color_alpha(theme::STATUS_CRIT, 130))
-                .text_xs()
+                .text_size(px(theme::TEXT_SECONDARY_PX))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::color(theme::TEXT_PRIMARY));
             if !busy {
@@ -2109,49 +2175,28 @@ impl NetFlashDashboard {
                 "Confirm Remove"
             });
 
-            let installed_exe = config::installed_exe_path();
-            let portable_line = self.portable_origin.as_ref().and_then(|p| {
-                (!config::is_same_exe_path(p, &installed_exe)).then(|| {
-                    let clean_p = config::strip_verbatim_path(p);
-                    let folder = p
-                        .parent()
-                        .and_then(|d| d.file_name())
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "portable folder".to_string());
-                    div()
-                        .text_xs()
-                        .text_color(theme::color(theme::TEXT_SECONDARY))
-                        .child(format!("Portable copy ({folder}): {clean_p}"))
-                        .into_any_element()
-                })
-            });
-
-            inner = inner.child(
+            children.push(
                 div()
                     .w_full()
-                    .flex_shrink_0()
-                    .p_3p5()
-                    .rounded_lg()
-                    .bg(theme::color_alpha(theme::STATUS_CRIT, 16))
-                    .border_1()
-                    .border_color(theme::color_alpha(theme::STATUS_CRIT, 95))
+                    .pt(px(theme::SPACE_3))
+                    .border_t_1()
+                    .border_color(theme::color_alpha(theme::STATUS_CRIT, 75))
                     .flex()
                     .flex_col()
-                    .gap_2p5()
+                    .gap(px(theme::SPACE_2))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(theme::TEXT_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::color(theme::STATUS_CRIT))
                             .child("Are you sure you want to remove NetFlash?"),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(theme::TEXT_SECONDARY_PX))
                             .text_color(theme::color(theme::TEXT_SECONDARY))
-                            .child("Removes Windows Run startup entry, stops the running daemon, and deletes %LOCALAPPDATA%\\NetFlash\\netflash.exe plus the current netflash.exe."),
+                            .child(format!("Deletes: {exe_display}")),
                     )
-                    .children(portable_line)
                     .child(
                         div()
                             .id("uninstall-delete-data-toggle")
@@ -2169,7 +2214,7 @@ impl NetFlashDashboard {
                                 div()
                                     .size_4()
                                     .flex_shrink_0()
-                                    .rounded_sm()
+                                    .rounded(px(4.0))
                                     .bg(if delete_checked {
                                         theme::color(theme::STATUS_CRIT)
                                     } else {
@@ -2179,21 +2224,21 @@ impl NetFlashDashboard {
                                     .border_color(if delete_checked {
                                         theme::color(theme::STATUS_CRIT)
                                     } else {
-                                        theme::color(theme::BORDER_HIGHLIGHT)
+                                        theme::hairline_border()
                                     })
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_xs()
+                                    .text_size(px(theme::TEXT_CAPTION))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::color(theme::TEXT_PRIMARY))
                                     .child(if delete_checked { "\u{2713}" } else { "" }),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(theme::TEXT_SECONDARY_PX))
                                     .text_color(theme::color(theme::TEXT_PRIMARY))
-                                    .child("Also delete my history and settings (%APPDATA%\\NetFlash\\)"),
+                                    .child("Also delete history and settings (%APPDATA%\\NetFlash\\)"),
                             ),
                     )
                     .child(
@@ -2201,18 +2246,18 @@ impl NetFlashDashboard {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2()
+                            .gap(px(theme::SPACE_2))
                             .child(confirm_btn)
                             .child(
                                 div()
                                     .id("cancel-remove-btn")
                                     .px_3()
                                     .py_1p5()
-                                    .rounded_lg()
+                                    .rounded(px(theme::RADIUS_CONTROL))
                                     .bg(theme::color(theme::BG_SURFACE))
                                     .border_1()
-                                    .border_color(theme::color(theme::BORDER))
-                                    .text_xs()
+                                    .border_color(theme::hairline_border())
+                                    .text_size(px(theme::TEXT_SECONDARY_PX))
                                     .text_color(theme::color(theme::TEXT_SECONDARY))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::color(theme::BG_ELEVATED)))
@@ -2223,30 +2268,72 @@ impl NetFlashDashboard {
                                     }))
                                     .child("Cancel"),
                             ),
-                    ),
+                    )
+                    .into_any_element(),
             );
         }
 
-        panel("Remove NetFlash", None, inner).into_any_element()
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .p(px(theme::SPACE_4))
+            .rounded(px(theme::RADIUS_CARD))
+            .bg(theme::color_alpha(theme::STATUS_CRIT, 14))
+            .border_1()
+            .border_color(theme::color_alpha(theme::STATUS_CRIT, 85))
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_2))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .pb(px(theme::SPACE_2))
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_CARD_TITLE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::color(theme::STATUS_CRIT))
+                            .child("Remove NetFlash"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_SECONDARY_PX))
+                            .text_color(theme::color(theme::TEXT_SECONDARY))
+                            .child("Cleanly uninstall this executable and optional user data"),
+                    ),
+            )
+            .children(children)
+            .into_any_element()
     }
 }
 
 /// Two-layer scroll wrapper so top cards never clip when flex content overflows.
-fn scroll_page(id: &'static str, compact: bool, content: impl IntoElement) -> impl IntoElement {
-    div()
+fn scroll_page(
+    id: &'static str,
+    compact: bool,
+    scroll_handle: Option<&ScrollHandle>,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    let mut outer = div()
         .id(id)
         .flex_1()
         .min_h_0()
         .w_full()
-        .overflow_y_scroll()
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .p(if compact { px(16.0) } else { px(24.0) })
-                .child(content),
-        )
+        .overflow_y_scroll();
+    if let Some(handle) = scroll_handle {
+        outer = outer.track_scroll(handle);
+    }
+    outer.child(
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .p(px(if compact { theme::SPACE_4 } else { theme::SPACE_6 }))
+            .child(content),
+    )
 }
 
 fn responsive_two_col(
@@ -2260,7 +2347,7 @@ fn responsive_two_col(
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap(px(theme::SPACE_4))
             .child(a)
             .child(b)
     } else {
@@ -2269,7 +2356,7 @@ fn responsive_two_col(
             .flex_shrink_0()
             .flex()
             .flex_row()
-            .gap_5()
+            .gap(px(theme::SPACE_4))
             .child(a)
             .child(b)
     }
@@ -2344,10 +2431,13 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
     let mut pill = div()
         .px_3()
         .py_1p5()
-        .rounded_lg()
+        .rounded(px(theme::RADIUS_CONTROL))
         .bg(theme::color_alpha(bg_hex, bg_alpha))
         .border_1()
-        .border_color(theme::color_alpha(border_hex, if cfg.background_opacity == 0 { 28 } else { 160 }))
+        .border_color(theme::color_alpha(
+            border_hex,
+            if cfg.background_opacity == 0 { 28 } else { 160 },
+        ))
         .font_family(cfg.font_family.face_name())
         .text_size(font_px)
         .font_weight(gpui_weight)
@@ -2424,32 +2514,30 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
     div()
         .w_full()
         .flex_shrink_0()
-        .px_4()
-        .py_3()
-        .rounded_lg()
-        .bg(theme::color(theme::BG_BASE))
-        .border_1()
-        .border_color(theme::color(theme::BORDER_SUBTLE))
+        .px(px(theme::SPACE_4))
+        .py(px(theme::SPACE_3))
+        .rounded(px(theme::RADIUS_CONTROL))
+        .bg(theme::color(theme::BG_SURFACE))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap(px(theme::SPACE_4))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap(px(2.0))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(theme::TEXT_CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::color(theme::TEXT_SECONDARY))
                         .child("LIVE TASKBAR PREVIEW"),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(theme::TEXT_CAPTION))
                         .text_color(theme::color(theme::TEXT_MUTED))
                         .child(format!(
                             "{} \u{2022} {} {}px",
@@ -2464,15 +2552,96 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
                 .flex_shrink_0()
                 .px_3()
                 .py_1p5()
-                .rounded_lg()
+                .rounded(px(theme::RADIUS_CONTROL))
                 .bg(theme::color(0x0c111b))
                 .border_1()
-                .border_color(theme::color(theme::BORDER))
+                .border_color(theme::hairline_border())
                 .flex()
                 .flex_row()
                 .items_center()
                 .child(pill),
         )
+}
+
+fn theme_swatch_option(
+    id: &'static str,
+    theme_preset: DashboardTheme,
+    active: bool,
+    cx: &mut Context<NetFlashDashboard>,
+) -> impl IntoElement {
+    let pal = theme::palette_for(theme_preset);
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px_2p5()
+        .py_1p5()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .border_1()
+        .border_color(if active {
+            theme::color(theme::ACCENT_CYAN)
+        } else {
+            theme::hairline_border()
+        })
+        .bg(if active {
+            theme::color_alpha(theme::ACCENT_CYAN, 24)
+        } else {
+            theme::color(theme::BG_SURFACE)
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::color(theme::BG_HOVER)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let mut next = this.config.clone();
+            next.dashboard_theme = theme_preset;
+            this.apply_config_change(next, cx);
+        }))
+        .child(
+            div()
+                .w(px(18.0))
+                .h(px(14.0))
+                .rounded(px(4.0))
+                .bg(theme::color(pal.bg_base))
+                .border_1()
+                .border_color(theme::color(pal.border))
+                .p(px(2.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(div().size(px(5.0)).rounded_full().bg(theme::color(pal.bg_panel)))
+                .child(div().size(px(5.0)).rounded_full().bg(theme::color(pal.accent_cyan))),
+        )
+        .child(
+            div()
+                .text_size(px(theme::TEXT_SECONDARY_PX))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    theme::color(theme::TEXT_PRIMARY)
+                } else {
+                    theme::color(theme::TEXT_SECONDARY)
+                })
+                .child(theme_preset.label()),
+        )
+}
+
+fn widget_style_btn(
+    id: &'static str,
+    style: WidgetColorStyle,
+    current: WidgetColorStyle,
+    cx: &mut Context<NetFlashDashboard>,
+) -> impl IntoElement {
+    segmented_option(id, style.label(), current == style, cx, move |this, cx| {
+        let mut next = this.config.clone();
+        next.color_style = style;
+        this.apply_config_change(next, cx);
+    })
 }
 
 fn font_family_btn(
@@ -2559,19 +2728,19 @@ fn adapter_select_chip(
         .flex_shrink_0()
         .px_3()
         .py_1p5()
-        .rounded_lg()
+        .rounded(px(theme::RADIUS_CONTROL))
         .border_1()
         .border_color(if active {
             theme::color(theme::ACCENT_CYAN)
         } else {
-            theme::color(theme::BORDER)
+            theme::hairline_border()
         })
         .bg(if active {
-            theme::color_alpha(theme::ACCENT_CYAN, 28)
+            theme::color_alpha(theme::ACCENT_CYAN, 24)
         } else {
-            theme::color(theme::BG_PANEL)
+            theme::color(theme::BG_SURFACE)
         })
-        .text_xs()
+        .text_size(px(theme::TEXT_SECONDARY_PX))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -2599,16 +2768,12 @@ fn sidebar_nav_item(
     label: &'static str,
     shortcut: &'static str,
     active: bool,
+    icon_only: bool,
     cx: &mut Context<NetFlashDashboard>,
     on_click: impl Fn(&mut NetFlashDashboard, &mut Context<NetFlashDashboard>) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        theme::color_alpha(theme::ACCENT_CYAN, 22)
-    } else {
-        theme::color_alpha(0x000000, 0)
-    };
-    let border = if active {
-        theme::color_alpha(theme::ACCENT_CYAN, 70)
+        theme::color(theme::BG_ELEVATED)
     } else {
         theme::color_alpha(0x000000, 0)
     };
@@ -2617,33 +2782,47 @@ fn sidebar_nav_item(
     } else {
         theme::color(theme::TEXT_SECONDARY)
     };
+    let bar_col = if active {
+        theme::hsla_alpha(theme::ACCENT_CYAN, 1.0)
+    } else {
+        theme::hsla_alpha(theme::ACCENT_CYAN, 0.0)
+    };
 
-    div()
+    let mut row = div()
         .id(id)
         .w_full()
-        .px_3()
-        .py_2()
-        .rounded_lg()
+        .h(px(38.0))
+        .px(px(if icon_only { 6.0 } else { theme::SPACE_2 }))
+        .rounded(px(theme::RADIUS_CONTROL))
         .bg(bg)
-        .border_1()
-        .border_color(border)
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .cursor_pointer()
         .hover(|s| s.bg(theme::color(theme::BG_SURFACE)))
-        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)));
+
+    if icon_only {
+        return row
+            .justify_center()
+            .gap_1p5()
+            .child(div().w(px(3.0)).h(px(16.0)).rounded_full().bg(bar_col))
+            .child(charts::nav_icon(icon_kind, active));
+    }
+
+    row = row
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2p5()
+                .gap(px(theme::SPACE_2))
+                .child(div().w(px(3.0)).h(px(16.0)).rounded_full().bg(bar_col))
                 .child(charts::nav_icon(icon_kind, active))
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(px(theme::TEXT_BODY))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -2655,111 +2834,145 @@ fn sidebar_nav_item(
         )
         .child(
             div()
-                .px_1p5()
-                .py_0p5()
-                .rounded_md()
-                .bg(theme::color(theme::BG_BASE))
-                .border_1()
-                .border_color(theme::color(theme::BORDER_SUBTLE))
-                .text_xs()
+                .pr_1()
+                .text_size(px(theme::TEXT_CAPTION))
                 .text_color(theme::color(theme::TEXT_MUTED))
                 .child(shortcut),
-        )
+        );
+    row
 }
 
+fn split_value_and_unit(rate: &str) -> (String, String) {
+    match rate.split_once(' ') {
+        Some((num, unit)) => (num.to_string(), unit.to_string()),
+        None => (rate.to_string(), String::new()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn speed_hero_card(
     title: &'static str,
     arrow: &'static str,
     current_speed: String,
     peak_speed: String,
     avg_speed: String,
+    series: &[f32],
     accent_hex: u32,
     stacked: bool,
 ) -> impl IntoElement {
-    responsive_card(
-        stacked,
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .size_6()
-                                    .flex_shrink_0()
-                                    .rounded_lg()
-                                    .bg(theme::color_alpha(accent_hex, 32))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::color(accent_hex))
-                                    .child(arrow),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::color(theme::TEXT_SECONDARY))
-                                    .truncate()
-                                    .child(title),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px_2p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(theme::color_alpha(accent_hex, 24))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::color(accent_hex))
-                            .child(format!("Peak {peak_speed}")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::color(theme::TEXT_PRIMARY))
-                            .child(current_speed),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(theme::color(theme::BG_SURFACE))
-                            .border_1()
-                            .border_color(theme::color(theme::BORDER_SUBTLE))
-                            .text_xs()
-                            .text_color(theme::color(theme::TEXT_SECONDARY))
-                            .child(format!("Avg {avg_speed}")),
-                    ),
-            ),
-    )
+    let (num_str, unit_str) = split_value_and_unit(&current_speed);
+
+    let card = div()
+        .relative()
+        .overflow_hidden()
+        .p(px(theme::SPACE_4))
+        .rounded(px(theme::RADIUS_HERO))
+        .bg(theme::color(theme::BG_PANEL))
+        .border_1()
+        .border_color(theme::hairline_border())
+        .shadow(theme::card_shadow())
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(theme::hero_tint_gradient(accent_hex)),
+        )
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(px(theme::SPACE_3))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::SPACE_2))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .size_6()
+                                        .flex_shrink_0()
+                                        .rounded(px(theme::RADIUS_CONTROL))
+                                        .bg(theme::color_alpha(accent_hex, 28))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(theme::TEXT_SECONDARY_PX))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::color(accent_hex))
+                                        .child(arrow),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme::TEXT_BODY))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::color(theme::TEXT_SECONDARY))
+                                        .truncate()
+                                        .child(title),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .child(quiet_chip(format!("Peak {peak_speed}")))
+                                .child(quiet_chip(format!("Avg {avg_speed}"))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_baseline()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .min_w(px(108.0))
+                                .text_size(px(theme::TEXT_HERO))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::color(theme::TEXT_PRIMARY))
+                                .child(num_str),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_CARD_TITLE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::color(theme::TEXT_SECONDARY))
+                                .child(unit_str),
+                        ),
+                )
+                .child(charts::mini_sparkline(series, accent_hex, 34.0)),
+        );
+
+    if stacked {
+        card.w_full().flex_shrink_0()
+    } else {
+        card.flex_1().min_w_0()
+    }
+}
+
+fn quiet_chip(text: String) -> impl IntoElement {
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .bg(theme::color(theme::BG_ELEVATED))
+        .text_size(px(theme::TEXT_CAPTION))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::color(theme::TEXT_SECONDARY))
+        .child(text)
 }
 
 fn summary_stat_card(
@@ -2774,100 +2987,91 @@ fn summary_stat_card(
         div()
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap(px(6.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .gap(px(theme::SPACE_2))
                     .child(div().size_2().rounded_full().bg(theme::color(accent_hex)))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(theme::TEXT_SECONDARY_PX))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::color(theme::TEXT_MUTED))
+                            .text_color(theme::color(theme::TEXT_SECONDARY))
                             .child(title),
                     ),
             )
             .child(
                 div()
-                    .text_xl()
+                    .text_size(px(theme::TEXT_PAGE_TITLE))
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme::color(theme::TEXT_PRIMARY))
                     .child(value),
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(theme::color(theme::TEXT_SECONDARY))
+                    .text_size(px(theme::TEXT_CAPTION))
+                    .text_color(theme::color(theme::TEXT_MUTED))
                     .child(subtitle),
             ),
     )
 }
 
+fn empty_table_state(msg: &'static str) -> impl IntoElement {
+    div()
+        .w_full()
+        .py(px(theme::SPACE_6))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(theme::TEXT_SECONDARY_PX))
+        .text_color(theme::color(theme::TEXT_MUTED))
+        .child(msg)
+}
+
 fn app_table_container(
     show_live_rates: bool,
     compact: bool,
-    show_estimate_badge: bool,
     rows: Vec<AnyElement>,
 ) -> impl IntoElement {
     let header = div()
         .w_full()
-        .px_3p5()
-        .py_2()
-        .bg(theme::color(theme::BG_PANEL))
+        .px(px(theme::SPACE_3))
+        .py(px(theme::SPACE_2))
+        .bg(theme::color(theme::BG_SURFACE))
+        .border_b_1()
+        .border_color(theme::hairline_border())
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_3()
-        .text_xs()
+        .gap(px(theme::SPACE_3))
+        .text_size(px(theme::TEXT_CAPTION))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::color(theme::TEXT_MUTED))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child("APPLICATION")
-                .children(show_estimate_badge.then(|| {
-                    div()
-                        .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(theme::color_alpha(theme::ACCENT_AMBER, 24))
-                        .border_1()
-                        .border_color(theme::color_alpha(theme::ACCENT_AMBER, 85))
-                        .text_color(theme::color(theme::ACCENT_AMBER))
-                        .child("Estimate")
-                })),
-        )
+        .child(div().flex_1().min_w_0().child("APPLICATION"))
         .child(
             div()
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_3()
+                .gap(px(theme::SPACE_3))
                 .children((show_live_rates && !compact).then(|| {
-                    div().w(px(138.0)).text_right().child("LIVE RATE")
+                    div().w(px(142.0)).text_right().child("LIVE RATE")
                 }))
-                .children((!compact).then(|| div().w(px(82.0)).text_right().child("DOWN")))
-                .children((!compact).then(|| div().w(px(82.0)).text_right().child("UP")))
-                .child(div().w(px(78.0)).text_right().child("TOTAL")),
+                .children((!compact).then(|| div().w(px(86.0)).text_right().child("DOWN")))
+                .children((!compact).then(|| div().w(px(86.0)).text_right().child("UP")))
+                .child(div().w(px(82.0)).text_right().child("TOTAL")),
         );
 
     div()
         .w_full()
-        .rounded_xl()
-        .bg(theme::color(theme::BG_SURFACE))
+        .rounded(px(theme::RADIUS_CONTROL))
         .border_1()
-        .border_color(theme::color(theme::BORDER_SUBTLE))
+        .border_color(theme::hairline_border())
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -2878,10 +3082,8 @@ fn app_table_container(
 fn plain_default_app_icon() -> AnyElement {
     div()
         .size(px(20.0))
-        .rounded_sm()
-        .bg(theme::color(theme::BG_SURFACE))
-        .border_1()
-        .border_color(theme::color(theme::BORDER_HIGHLIGHT))
+        .rounded(px(6.0))
+        .bg(theme::color(theme::BG_ELEVATED))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -2889,7 +3091,7 @@ fn plain_default_app_icon() -> AnyElement {
             div()
                 .w_full()
                 .h(px(5.0))
-                .bg(theme::color_alpha(theme::TEXT_MUTED, 90)),
+                .bg(theme::color_alpha(theme::ACCENT_CYAN, 75)),
         )
         .child(
             div()
@@ -2901,13 +3103,14 @@ fn plain_default_app_icon() -> AnyElement {
                     div()
                         .size(px(6.0))
                         .rounded_full()
-                        .bg(theme::color_alpha(theme::TEXT_MUTED, 110)),
+                        .bg(theme::color_alpha(theme::TEXT_SECONDARY, 120)),
                 ),
         )
         .into_any_element()
 }
 
 fn app_usage_row(
+    idx: usize,
     app: &AppUsageEntry,
     max_total_bytes: u64,
     unit: RateUnit,
@@ -2916,141 +3119,137 @@ fn app_usage_row(
     icon: Option<Arc<Image>>,
 ) -> AnyElement {
     let combined = app.total_rx_bytes.saturating_add(app.total_tx_bytes);
-    let share_pct = ((combined as f64 / max_total_bytes.max(1) as f64) * 100.0) as f32;
-    let icon_content = match icon {
-        Some(image) => img(ImageSource::Image(image))
+    let share_ratio = (combined as f64 / max_total_bytes.max(1) as f64).clamp(0.0, 1.0) as f32;
+
+    let icon_el = match icon {
+        Some(image) => div()
             .size(px(20.0))
-            .object_fit(ObjectFit::Contain)
+            .flex_shrink_0()
+            .rounded(px(6.0))
+            .overflow_hidden()
+            .child(
+                img(ImageSource::Image(image))
+                    .size(px(20.0))
+                    .object_fit(ObjectFit::Contain),
+            )
             .into_any_element(),
         None => plain_default_app_icon(),
     };
 
-    div()
+    let mut row = div()
+        .id(("app-row", idx))
+        .relative()
         .w_full()
         .flex_shrink_0()
-        .px_3p5()
-        .py_2p5()
-        .border_t_1()
-        .border_color(theme::color(theme::BORDER_SUBTLE))
+        .px(px(theme::SPACE_3))
+        .py(px(10.0))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2p5()
-                .child(
-                    div()
-                        .size_7()
-                        .flex_shrink_0()
-                        .rounded_lg()
-                        .bg(theme::color(theme::BG_ELEVATED))
-                        .border_1()
-                        .border_color(theme::color(theme::BORDER))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_content),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::color(theme::TEXT_PRIMARY))
-                                        .truncate()
-                                        .child(app.name.clone()),
-                                )
-                                .children((app.active_connections > 0).then(|| {
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .bg(theme::color(theme::BG_ELEVATED))
-                                        .text_xs()
-                                        .text_color(theme::color(theme::TEXT_MUTED))
-                                        .child(format!("{}", app.active_connections))
-                                })),
-                        )
-                        .child(charts::usage_bar(
-                            share_pct,
-                            theme::ACCENT_CYAN,
-                            theme::ACCENT_EMERALD,
-                            3.0,
-                        )),
-                ),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .text_xs()
-                .children((show_live_rates && !compact).then(|| {
-                    div()
-                        .w(px(138.0))
-                        .text_right()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::color(theme::TEXT_SECONDARY))
-                        .child(format!(
-                            "\u{2191}{}  \u{2193}{}",
-                            telemetry::format_rate(app.tx_bps, unit),
-                            telemetry::format_rate(app.rx_bps, unit),
-                        ))
-                }))
-                .children((!compact).then(|| {
-                    div()
-                        .w(px(82.0))
-                        .text_right()
-                        .text_color(theme::color(theme::ACCENT_EMERALD))
-                        .child(format!(
-                            "\u{2193} {}",
-                            telemetry::format_bytes(app.total_rx_bytes)
-                        ))
-                }))
-                .children((!compact).then(|| {
-                    div()
-                        .w(px(82.0))
-                        .text_right()
-                        .text_color(theme::color(theme::ACCENT_AMBER))
-                        .child(format!(
-                            "\u{2191} {}",
-                            telemetry::format_bytes(app.total_tx_bytes)
-                        ))
-                }))
-                .child(
-                    div()
-                        .w(px(78.0))
-                        .text_right()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::color(theme::TEXT_PRIMARY))
-                        .child(telemetry::format_bytes(combined)),
-                ),
-        )
-        .into_any_element()
+        .gap(px(theme::SPACE_3))
+        .hover(|s| s.bg(theme::hsla_alpha(theme::TEXT_PRIMARY, 0.04)));
+
+    if idx > 0 {
+        row = row.border_t_1().border_color(theme::hairline_border());
+    }
+
+    row.child(
+        div()
+            .absolute()
+            .inset_y_0()
+            .left_0()
+            .w(relative(share_ratio))
+            .bg(theme::hsla_alpha(theme::ACCENT_CYAN, 0.06)),
+    )
+    .child(
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(icon_el)
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_BODY))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::color(theme::TEXT_PRIMARY))
+                    .truncate()
+                    .child(app.name.clone()),
+            )
+            .children((app.active_connections > 0).then(|| {
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(theme::color(theme::BG_ELEVATED))
+                    .text_size(px(theme::TEXT_CAPTION))
+                    .text_color(theme::color(theme::TEXT_MUTED))
+                    .child(format!("{}", app.active_connections))
+            })),
+    )
+    .child(
+        div()
+            .relative()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(theme::SPACE_3))
+            .text_size(px(theme::TEXT_SECONDARY_PX))
+            .children((show_live_rates && !compact).then(|| {
+                div()
+                    .w(px(142.0))
+                    .text_right()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::color(theme::TEXT_SECONDARY))
+                    .child(format!(
+                        "\u{2191}{}  \u{2193}{}",
+                        telemetry::format_rate(app.tx_bps, unit),
+                        telemetry::format_rate(app.rx_bps, unit),
+                    ))
+            }))
+            .children((!compact).then(|| {
+                div()
+                    .w(px(86.0))
+                    .text_right()
+                    .text_color(theme::color(theme::ACCENT_EMERALD))
+                    .child(format!(
+                        "\u{2193} {}",
+                        telemetry::format_bytes(app.total_rx_bytes)
+                    ))
+            }))
+            .children((!compact).then(|| {
+                div()
+                    .w(px(86.0))
+                    .text_right()
+                    .text_color(theme::color(theme::ACCENT_AMBER))
+                    .child(format!(
+                        "\u{2191} {}",
+                        telemetry::format_bytes(app.total_tx_bytes)
+                    ))
+            }))
+            .child(
+                div()
+                    .w(px(82.0))
+                    .text_right()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::color(theme::TEXT_PRIMARY))
+                    .child(telemetry::format_bytes(combined)),
+            ),
+    )
+    .into_any_element()
 }
 
-fn adapter_row(nic: &AdapterSnapshot, unit: RateUnit, compact: bool) -> AnyElement {
+fn adapter_row(
+    with_top_divider: bool,
+    nic: &AdapterSnapshot,
+    unit: RateUnit,
+    compact: bool,
+) -> AnyElement {
     let status_hex = if nic.is_up {
         theme::STATUS_OK
     } else {
@@ -3059,109 +3258,105 @@ fn adapter_row(nic: &AdapterSnapshot, unit: RateUnit, compact: bool) -> AnyEleme
     let status_text = if nic.is_up { "Connected" } else { "Offline" };
     let kind_text = if nic.is_physical { "Physical" } else { "Virtual" };
 
-    div()
+    let mut row = div()
         .w_full()
         .flex_shrink_0()
-        .px_3p5()
-        .py_3()
-        .border_b_1()
-        .border_color(theme::color(theme::BORDER_SUBTLE))
+        .py(px(10.0))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_4()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(div().size_2().flex_shrink_0().rounded_full().bg(theme::color(status_hex)))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::color(theme::TEXT_PRIMARY))
-                                .truncate()
-                                .child(nic.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(theme::color(theme::BG_ELEVATED))
-                                .text_xs()
-                                .text_color(theme::color(theme::TEXT_MUTED))
-                                .child(kind_text),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(theme::color_alpha(status_hex, 24))
-                                .text_xs()
-                                .text_color(theme::color(status_hex))
-                                .child(status_text),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::color(theme::TEXT_MUTED))
-                        .truncate()
-                        .child(format!(
-                            "{}  \u{2022}  Session RX {} / TX {}",
-                            nic.description,
-                            telemetry::format_bytes(nic.session_rx_bytes),
-                            telemetry::format_bytes(nic.session_tx_bytes),
-                        )),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .flex_shrink_0()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .children((!compact).then(|| {
-                    div()
-                        .px_2p5()
-                        .py_1()
-                        .rounded_md()
-                        .bg(theme::color_alpha(theme::ACCENT_AMBER, 24))
-                        .text_color(theme::color(theme::ACCENT_AMBER))
-                        .child(format!(
-                            "\u{2191} {}",
-                            telemetry::format_rate(nic.tx_bps, unit)
-                        ))
-                }))
-                .child(
-                    div()
-                        .px_2p5()
-                        .py_1()
-                        .rounded_md()
-                        .bg(theme::color_alpha(theme::ACCENT_EMERALD, 24))
-                        .text_color(theme::color(theme::ACCENT_EMERALD))
-                        .child(format!(
-                            "\u{2193} {}",
-                            telemetry::format_rate(nic.rx_bps, unit)
-                        )),
-                ),
-        )
-        .into_any_element()
+        .gap(px(theme::SPACE_4));
+
+    if with_top_divider {
+        row = row.border_t_1().border_color(theme::hairline_border());
+    }
+
+    row.child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme::SPACE_2))
+                    .child(div().size_2().flex_shrink_0().rounded_full().bg(theme::color(status_hex)))
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_BODY))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::color(theme::TEXT_PRIMARY))
+                            .truncate()
+                            .child(nic.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(theme::RADIUS_CONTROL))
+                            .bg(theme::color(theme::BG_ELEVATED))
+                            .text_size(px(theme::TEXT_CAPTION))
+                            .text_color(theme::color(theme::TEXT_SECONDARY))
+                            .child(kind_text),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(theme::color_alpha(status_hex, 22))
+                            .text_size(px(theme::TEXT_CAPTION))
+                            .text_color(theme::color(status_hex))
+                            .child(status_text),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_CAPTION))
+                    .text_color(theme::color(theme::TEXT_MUTED))
+                    .truncate()
+                    .child(format!(
+                        "{}  \u{2022}  Session RX {} / TX {}",
+                        nic.description,
+                        telemetry::format_bytes(nic.session_rx_bytes),
+                        telemetry::format_bytes(nic.session_tx_bytes),
+                    )),
+            ),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(theme::SPACE_2))
+            .flex_shrink_0()
+            .text_size(px(theme::TEXT_SECONDARY_PX))
+            .font_weight(FontWeight::SEMIBOLD)
+            .children((!compact).then(|| {
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(theme::color_alpha(theme::ACCENT_AMBER, 22))
+                    .text_color(theme::color(theme::ACCENT_AMBER))
+                    .child(format!("\u{2191} {}", telemetry::format_rate(nic.tx_bps, unit)))
+            }))
+            .child(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(theme::color_alpha(theme::ACCENT_EMERALD, 22))
+                    .text_color(theme::color(theme::ACCENT_EMERALD))
+                    .child(format!("\u{2193} {}", telemetry::format_rate(nic.rx_bps, unit))),
+            ),
+    )
+    .into_any_element()
 }
 
 fn range_pill(
@@ -3175,28 +3370,48 @@ fn range_pill(
         .id(id)
         .flex_shrink_0()
         .px_3()
-        .py_1p5()
-        .rounded_lg()
+        .py_1()
+        .rounded(px(6.0))
         .bg(if active {
-            theme::color(theme::BG_ELEVATED)
+            theme::color(theme::BG_PANEL)
         } else {
             theme::color_alpha(0x000000, 0)
         })
-        .text_xs()
+        .border_1()
+        .border_color(if active {
+            theme::hairline_border()
+        } else {
+            theme::hsla_alpha(0x000000, 0.0)
+        })
+        .text_size(px(theme::TEXT_SECONDARY_PX))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
             FontWeight::MEDIUM
         })
         .text_color(if active {
-            theme::color(theme::ACCENT_CYAN)
+            theme::color(theme::TEXT_PRIMARY)
         } else {
             theme::color(theme::TEXT_SECONDARY)
         })
         .cursor_pointer()
-        .hover(|s| s.bg(theme::color(theme::BG_SURFACE)))
+        .hover(|s| s.bg(theme::color(theme::BG_ELEVATED)))
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
         .child(label)
+}
+
+fn segmented_group(items: Vec<AnyElement>) -> impl IntoElement {
+    div()
+        .p(px(2.0))
+        .rounded(px(theme::RADIUS_CONTROL))
+        .bg(theme::color(theme::BG_SURFACE))
+        .border_1()
+        .border_color(theme::hairline_border())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .children(items)
 }
 
 fn segmented_option(
@@ -3209,21 +3424,21 @@ fn segmented_option(
     div()
         .id(id)
         .flex_shrink_0()
-        .px_3()
-        .py_1p5()
-        .rounded_lg()
+        .px_2p5()
+        .py_1()
+        .rounded(px(6.0))
+        .bg(if active {
+            theme::color(theme::BG_ELEVATED)
+        } else {
+            theme::color_alpha(0x000000, 0)
+        })
         .border_1()
         .border_color(if active {
-            theme::color(theme::ACCENT_CYAN)
+            theme::color_alpha(theme::ACCENT_CYAN, 110)
         } else {
-            theme::color(theme::BORDER)
+            theme::hsla_alpha(0x000000, 0.0)
         })
-        .bg(if active {
-            theme::color_alpha(theme::ACCENT_CYAN, 28)
-        } else {
-            theme::color(theme::BG_PANEL)
-        })
-        .text_xs()
+        .text_size(px(theme::TEXT_SECONDARY_PX))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -3240,8 +3455,50 @@ fn segmented_option(
         .child(label.into())
 }
 
-fn option_row(
+fn settings_group_card(
+    title: &'static str,
+    subtitle: impl Into<SharedString>,
+    rows: Vec<AnyElement>,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .p(px(theme::SPACE_4))
+        .rounded(px(theme::RADIUS_CARD))
+        .bg(theme::panel_gradient())
+        .border_1()
+        .border_color(theme::hairline_border())
+        .shadow(theme::card_shadow())
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .pb(px(theme::SPACE_3))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_CARD_TITLE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::color(theme::TEXT_PRIMARY))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_SECONDARY_PX))
+                        .text_color(theme::color(theme::TEXT_MUTED))
+                        .truncate()
+                        .child(subtitle.into()),
+                ),
+        )
+        .children(rows)
+}
+
+fn grouped_row(
     stacked: bool,
+    with_top_divider: bool,
     title: &'static str,
     subtitle: impl Into<SharedString>,
     controls: impl IntoElement,
@@ -3249,56 +3506,37 @@ fn option_row(
     let label_block = div()
         .flex()
         .flex_col()
-        .gap_0p5()
+        .gap(px(2.0))
         .child(
             div()
-                .text_sm()
+                .text_size(px(theme::TEXT_BODY))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::color(theme::TEXT_PRIMARY))
                 .child(title),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(theme::TEXT_SECONDARY_PX))
                 .text_color(theme::color(theme::TEXT_MUTED))
+                .truncate()
                 .child(subtitle.into()),
         );
 
+    let mut base = div().w_full().flex_shrink_0().py(px(theme::SPACE_3)).flex();
+    if with_top_divider {
+        base = base.border_t_1().border_color(theme::hairline_border());
+    }
+
     if stacked {
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .p_3()
-            .rounded_lg()
-            .bg(theme::color(theme::BG_SURFACE))
-            .border_1()
-            .border_color(theme::color(theme::BORDER_SUBTLE))
-            .flex()
-            .flex_col()
-            .gap_2p5()
+        base.flex_col()
+            .gap(px(theme::SPACE_2))
             .child(label_block)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(controls),
-            )
+            .child(div().w_full().flex().flex_row().items_center().child(controls))
     } else {
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .p_3()
-            .rounded_lg()
-            .bg(theme::color(theme::BG_SURFACE))
-            .border_1()
-            .border_color(theme::color(theme::BORDER_SUBTLE))
-            .flex()
-            .flex_row()
+        base.flex_row()
             .items_center()
             .justify_between()
-            .gap_4()
+            .gap(px(theme::SPACE_4))
             .child(label_block.flex_1().min_w_0())
             .child(
                 div()
@@ -3326,18 +3564,16 @@ fn exact_tracking_setting_row(
         .id("set-exact-app-tracking")
         .w_full()
         .flex_shrink_0()
-        .p_3()
-        .rounded_lg()
-        .bg(theme::color(theme::BG_SURFACE))
-        .border_1()
-        .border_color(theme::color(theme::BORDER_SUBTLE))
+        .py(px(theme::SPACE_3))
+        .border_t_1()
+        .border_color(theme::hairline_border())
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap(px(theme::SPACE_4))
         .cursor_pointer()
-        .hover(|s| s.bg(theme::color(theme::BG_ELEVATED)))
+        .hover(|s| s.bg(theme::hsla_alpha(theme::TEXT_PRIMARY, 0.03)))
         .on_click(cx.listener(|this, _, _, cx| {
             let mut next = this.config.clone();
             next.exact_app_tracking = !next.exact_app_tracking;
@@ -3349,19 +3585,20 @@ fn exact_tracking_setting_row(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap(px(2.0))
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(px(theme::TEXT_BODY))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::color(theme::TEXT_PRIMARY))
-                        .child("Exact per-app tracking (requires administrator permission)"),
+                        .child("Exact Per-App Tracking (Requires Administrator)"),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(theme::TEXT_SECONDARY_PX))
                         .text_color(theme::color(theme::TEXT_MUTED))
-                        .child("Without administrator rights, per-app numbers are estimates while total usage stays exact."),
+                        .truncate()
+                        .child("Uses TCP EStats when elevated; otherwise shows estimates"),
                 ),
         )
         .child(
@@ -3370,146 +3607,116 @@ fn exact_tracking_setting_row(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2p5()
+                .gap(px(theme::SPACE_2))
                 .child(
                     div()
                         .flex_shrink_0()
                         .px_2p5()
                         .py_0p5()
                         .rounded_full()
-                        .bg(theme::color_alpha(badge_hex, 26))
-                        .border_1()
-                        .border_color(theme::color_alpha(badge_hex, 90))
-                        .text_xs()
+                        .bg(theme::color_alpha(badge_hex, 24))
+                        .text_size(px(theme::TEXT_CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::color(badge_hex))
                         .child(badge_text),
                 )
-                .child({
-                    let track = div()
-                        .flex_shrink_0()
-                        .w(px(44.0))
-                        .h(px(24.0))
-                        .p_0p5()
-                        .rounded_full()
-                        .bg(if enabled {
-                            theme::color(theme::ACCENT_EMERALD)
-                        } else {
-                            theme::color(theme::BG_ELEVATED)
-                        })
-                        .border_1()
-                        .border_color(if enabled {
-                            theme::color(theme::ACCENT_EMERALD)
-                        } else {
-                            theme::color(theme::BORDER_HIGHLIGHT)
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center();
-                    let track = if enabled {
-                        track.justify_end()
-                    } else {
-                        track.justify_start()
-                    };
-                    track.child(
-                        div()
-                            .size_4()
-                            .rounded_full()
-                            .bg(theme::color(theme::TEXT_PRIMARY)),
-                    )
-                }),
+                .child(toggle_switch(enabled)),
         )
 }
 
-fn toggle_setting_row(
+fn grouped_toggle_row(
     id: &'static str,
+    with_top_divider: bool,
     title: &'static str,
     subtitle: &'static str,
     enabled: bool,
     cx: &mut Context<NetFlashDashboard>,
     on_click: impl Fn(&mut NetFlashDashboard, &mut Context<NetFlashDashboard>) + 'static,
 ) -> impl IntoElement {
-    div()
+    let mut base = div()
         .id(id)
         .w_full()
         .flex_shrink_0()
-        .p_3()
-        .rounded_lg()
-        .bg(theme::color(theme::BG_SURFACE))
-        .border_1()
-        .border_color(theme::color(theme::BORDER_SUBTLE))
+        .py(px(theme::SPACE_3))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap(px(theme::SPACE_4))
         .cursor_pointer()
-        .hover(|s| s.bg(theme::color(theme::BG_ELEVATED)))
-        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::color(theme::TEXT_PRIMARY))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::color(theme::TEXT_MUTED))
-                        .child(subtitle),
-                ),
-        )
-        .child({
-            let track = div()
-                .flex_shrink_0()
-                .w(px(44.0))
-                .h(px(24.0))
-                .p_0p5()
-                .rounded_full()
-                .bg(if enabled {
-                    theme::color(theme::ACCENT_EMERALD)
-                } else {
-                    theme::color(theme::BG_ELEVATED)
-                })
-                .border_1()
-                .border_color(if enabled {
-                    theme::color(theme::ACCENT_EMERALD)
-                } else {
-                    theme::color(theme::BORDER_HIGHLIGHT)
-                })
-                .flex()
-                .flex_row()
-                .items_center();
-            let track = if enabled {
-                track.justify_end()
-            } else {
-                track.justify_start()
-            };
-            track.child(
+        .hover(|s| s.bg(theme::hsla_alpha(theme::TEXT_PRIMARY, 0.03)))
+        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)));
+
+    if with_top_divider {
+        base = base.border_t_1().border_color(theme::hairline_border());
+    }
+
+    base.child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
                 div()
-                    .size_4()
-                    .rounded_full()
-                    .bg(theme::color(theme::TEXT_PRIMARY)),
+                    .text_size(px(theme::TEXT_BODY))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::color(theme::TEXT_PRIMARY))
+                    .child(title),
             )
+            .child(
+                div()
+                    .text_size(px(theme::TEXT_SECONDARY_PX))
+                    .text_color(theme::color(theme::TEXT_MUTED))
+                    .truncate()
+                    .child(subtitle),
+            ),
+    )
+    .child(toggle_switch(enabled))
+}
+
+fn toggle_switch(enabled: bool) -> impl IntoElement {
+    let track = div()
+        .flex_shrink_0()
+        .w(px(42.0))
+        .h(px(22.0))
+        .p(px(2.0))
+        .rounded_full()
+        .bg(if enabled {
+            theme::color(theme::ACCENT_EMERALD)
+        } else {
+            theme::color(theme::BG_ELEVATED)
         })
+        .border_1()
+        .border_color(if enabled {
+            theme::color(theme::ACCENT_EMERALD)
+        } else {
+            theme::hairline_border()
+        })
+        .flex()
+        .flex_row()
+        .items_center();
+    let track = if enabled {
+        track.justify_end()
+    } else {
+        track.justify_start()
+    };
+    track.child(div().size_4().rounded_full().bg(if enabled {
+        theme::color(0xffffff)
+    } else {
+        theme::color(theme::TEXT_SECONDARY)
+    }))
 }
 
 fn responsive_card(stacked: bool, body: impl IntoElement) -> impl IntoElement {
     let base = div()
         .overflow_hidden()
-        .p_4()
-        .rounded_xl()
+        .p(px(theme::SPACE_4))
+        .rounded(px(theme::RADIUS_CARD))
         .bg(theme::panel_gradient())
         .border_1()
-        .border_color(theme::color(theme::BORDER))
+        .border_color(theme::hairline_border())
         .shadow(theme::card_shadow())
         .flex()
         .flex_col()
@@ -3522,59 +3729,63 @@ fn responsive_card(stacked: bool, body: impl IntoElement) -> impl IntoElement {
     }
 }
 
-fn panel(
+fn panel_card(
     title: impl Into<SharedString>,
-    right_meta: Option<SharedString>,
+    badge_chip: Option<&'static str>,
+    right_content: AnyElement,
     body: impl IntoElement,
 ) -> impl IntoElement {
-    let mut header = div()
+    let left_title = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(theme::SPACE_2))
+        .child(
+            div()
+                .text_size(px(theme::TEXT_CARD_TITLE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::color(theme::TEXT_PRIMARY))
+                .child(title.into()),
+        )
+        .children(badge_chip.map(|label| {
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(theme::color_alpha(theme::ACCENT_AMBER, 22))
+                .text_size(px(theme::TEXT_CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::color(theme::ACCENT_AMBER))
+                .child(label)
+        }));
+
+    let header = div()
         .w_full()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::color(theme::TEXT_PRIMARY))
-                .child(title.into()),
-        );
-
-    if let Some(meta) = right_meta {
-        header = header.child(
-            div()
-                .flex_shrink_0()
-                .px_2p5()
-                .py_0p5()
-                .rounded_full()
-                .bg(theme::color(theme::BG_SURFACE))
-                .border_1()
-                .border_color(theme::color(theme::BORDER_SUBTLE))
-                .text_xs()
-                .text_color(theme::color(theme::TEXT_SECONDARY))
-                .truncate()
-                .child(meta),
-        );
-    }
+        .gap(px(theme::SPACE_3))
+        .child(left_title)
+        .child(div().flex_shrink_0().child(right_content));
 
     div()
         .w_full()
         .flex_shrink_0()
         .overflow_hidden()
-        .p_4()
-        .rounded_xl()
+        .p(px(theme::SPACE_4))
+        .rounded(px(theme::RADIUS_CARD))
         .bg(theme::panel_gradient())
         .border_1()
-        .border_color(theme::color(theme::BORDER))
+        .border_color(theme::hairline_border())
         .shadow(theme::card_shadow())
         .child(
             div()
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap_3()
+                .gap(px(theme::SPACE_3))
                 .child(header)
                 .child(body),
         )
@@ -3588,18 +3799,14 @@ fn vital_chip(dot_hex: u32, label: &'static str, value: String) -> impl IntoElem
         .rounded_full()
         .bg(theme::color(theme::BG_PANEL))
         .border_1()
-        .border_color(theme::color(theme::BORDER))
+        .border_color(theme::hairline_border())
         .flex()
         .flex_row()
         .items_center()
         .gap_1p5()
-        .text_xs()
+        .text_size(px(theme::TEXT_CAPTION))
         .child(div().size_2().rounded_full().bg(theme::color(dot_hex)))
-        .child(
-            div()
-                .text_color(theme::color(theme::TEXT_MUTED))
-                .child(label),
-        )
+        .child(div().text_color(theme::color(theme::TEXT_MUTED)).child(label))
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -3615,7 +3822,7 @@ fn spec_row(label: &'static str, value: String) -> impl IntoElement {
         .items_center()
         .justify_between()
         .gap_2()
-        .text_xs()
+        .text_size(px(theme::TEXT_CAPTION))
         .child(
             div()
                 .text_color(theme::color(theme::TEXT_MUTED))
@@ -3637,7 +3844,7 @@ fn metric_kv(label: &'static str, value: String) -> impl IntoElement {
         .items_center()
         .justify_between()
         .gap_2()
-        .text_xs()
+        .text_size(px(theme::TEXT_SECONDARY_PX))
         .child(
             div()
                 .text_color(theme::color(theme::TEXT_MUTED))
@@ -3659,7 +3866,7 @@ fn legend_dot(hex: u32, label: String) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap_1p5()
-        .text_xs()
+        .text_size(px(theme::TEXT_SECONDARY_PX))
         .text_color(theme::color(theme::TEXT_SECONDARY))
         .child(div().size_2().rounded_full().bg(theme::color(hex)))
         .child(label)

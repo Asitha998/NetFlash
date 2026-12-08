@@ -7,6 +7,27 @@ use gpui::{
 
 use crate::config::DashboardTheme;
 
+// Spacing scale (4, 8, 12, 16, 24, 32)
+pub const SPACE_1: f32 = 4.0;
+pub const SPACE_2: f32 = 8.0;
+pub const SPACE_3: f32 = 12.0;
+pub const SPACE_4: f32 = 16.0;
+pub const SPACE_6: f32 = 24.0;
+pub const SPACE_8: f32 = 32.0;
+
+// Radius scale (8 controls, 12 cards, 16 hero cards)
+pub const RADIUS_CONTROL: f32 = 8.0;
+pub const RADIUS_CARD: f32 = 12.0;
+pub const RADIUS_HERO: f32 = 16.0;
+
+// Typography scale
+pub const TEXT_CAPTION: f32 = 11.0;
+pub const TEXT_SECONDARY_PX: f32 = 12.0;
+pub const TEXT_BODY: f32 = 13.0;
+pub const TEXT_CARD_TITLE: f32 = 15.0;
+pub const TEXT_PAGE_TITLE: f32 = 22.0;
+pub const TEXT_HERO: f32 = 32.0;
+
 pub const BG_BASE: u32 = 0xFF00_0001;
 pub const BG_SIDEBAR: u32 = 0xFF00_0002;
 pub const BG_PANEL: u32 = 0xFF00_0003;
@@ -59,23 +80,24 @@ pub struct Palette {
     pub status_ok: u32,
     pub status_warn: u32,
     pub status_crit: u32,
+    pub border_alpha: f32,
     pub shadow_alpha: f32,
 }
 
 const OBSIDIAN_DARK: Palette = Palette {
-    bg_base: 0x06090f,
-    bg_sidebar: 0x090e17,
-    bg_panel: 0x0d1422,
-    bg_panel_top: 0x131c2e,
-    bg_surface: 0x111927,
-    bg_elevated: 0x1a2538,
-    bg_hover: 0x223049,
-    border: 0x1e293b,
-    border_subtle: 0x151f30,
-    border_highlight: 0x334155,
+    bg_base: 0x0b0f17,
+    bg_sidebar: 0x0f141e,
+    bg_panel: 0x131926,
+    bg_panel_top: 0x161d2c,
+    bg_surface: 0x171f2e,
+    bg_elevated: 0x1d2738,
+    bg_hover: 0x243045,
+    border: 0x334155,
+    border_subtle: 0x243044,
+    border_highlight: 0x475569,
     text_primary: 0xf8fafc,
-    text_secondary: 0x94a3b8,
-    text_muted: 0x64748b,
+    text_secondary: 0xc2cfe0,
+    text_muted: 0x94a3b8,
     accent_cyan: 0x38bdf8,
     accent_indigo: 0x6366f1,
     accent_emerald: 0x34d399,
@@ -85,23 +107,24 @@ const OBSIDIAN_DARK: Palette = Palette {
     status_ok: 0x22c55e,
     status_warn: 0xf59e0b,
     status_crit: 0xef4444,
-    shadow_alpha: 0.34,
+    border_alpha: 0.45,
+    shadow_alpha: 0.22,
 };
 
 const OLED_BLACK: Palette = Palette {
     bg_base: 0x000000,
-    bg_sidebar: 0x040507,
-    bg_panel: 0x06080b,
-    bg_panel_top: 0x0b0e14,
-    bg_surface: 0x0a0d12,
-    bg_elevated: 0x131822,
-    bg_hover: 0x1b2331,
-    border: 0x1a212e,
-    border_subtle: 0x10151e,
-    border_highlight: 0x2d384b,
+    bg_sidebar: 0x050608,
+    bg_panel: 0x0a0c10,
+    bg_panel_top: 0x0d1016,
+    bg_surface: 0x10131a,
+    bg_elevated: 0x161b24,
+    bg_hover: 0x1f2633,
+    border: 0x2d3748,
+    border_subtle: 0x1f2735,
+    border_highlight: 0x3b475c,
     text_primary: 0xffffff,
-    text_secondary: 0xa1adc2,
-    text_muted: 0x69768c,
+    text_secondary: 0xcbd5e1,
+    text_muted: 0x94a3b8,
     accent_cyan: 0x38bdf8,
     accent_indigo: 0x818cf8,
     accent_emerald: 0x34d399,
@@ -111,23 +134,24 @@ const OLED_BLACK: Palette = Palette {
     status_ok: 0x22c55e,
     status_warn: 0xf59e0b,
     status_crit: 0xf87171,
+    border_alpha: 0.50,
     shadow_alpha: 0.0,
 };
 
 const MIDNIGHT_SLATE: Palette = Palette {
-    bg_base: 0x0a1120,
-    bg_sidebar: 0x0f192d,
-    bg_panel: 0x14213a,
-    bg_panel_top: 0x1a2a49,
-    bg_surface: 0x172642,
-    bg_elevated: 0x203356,
-    bg_hover: 0x29406b,
-    border: 0x263b61,
-    border_subtle: 0x1c2d4c,
-    border_highlight: 0x3c588a,
+    bg_base: 0x0d1526,
+    bg_sidebar: 0x111c33,
+    bg_panel: 0x16233d,
+    bg_panel_top: 0x192845,
+    bg_surface: 0x1b2a47,
+    bg_elevated: 0x213354,
+    bg_hover: 0x293f66,
+    border: 0x3b537a,
+    border_subtle: 0x2b3f61,
+    border_highlight: 0x52709e,
     text_primary: 0xf1f5f9,
-    text_secondary: 0xa6b7d0,
-    text_muted: 0x7185a4,
+    text_secondary: 0xc7d6ea,
+    text_muted: 0x9cb0cc,
     accent_cyan: 0x22d3ee,
     accent_indigo: 0x60a5fa,
     accent_emerald: 0x4ade80,
@@ -137,23 +161,24 @@ const MIDNIGHT_SLATE: Palette = Palette {
     status_ok: 0x22c55e,
     status_warn: 0xf59e0b,
     status_crit: 0xef4444,
-    shadow_alpha: 0.28,
+    border_alpha: 0.45,
+    shadow_alpha: 0.20,
 };
 
 const DAYLIGHT_LIGHT: Palette = Palette {
-    bg_base: 0xf2f5fa,
-    bg_sidebar: 0xe7edf6,
+    bg_base: 0xf3f6fa,
+    bg_sidebar: 0xebf0f7,
     bg_panel: 0xffffff,
-    bg_panel_top: 0xf9fbff,
-    bg_surface: 0xf4f7fc,
-    bg_elevated: 0xe5ecf6,
-    bg_hover: 0xd9e3f0,
-    border: 0xd0dbe9,
-    border_subtle: 0xe1e8f2,
-    border_highlight: 0x9eb2ca,
+    bg_panel_top: 0xffffff,
+    bg_surface: 0xf6f8fc,
+    bg_elevated: 0xe9eef6,
+    bg_hover: 0xdfe7f2,
+    border: 0x94a3b8,
+    border_subtle: 0xcbd5e1,
+    border_highlight: 0x64748b,
     text_primary: 0x0f172a,
-    text_secondary: 0x475569,
-    text_muted: 0x64748b,
+    text_secondary: 0x334155,
+    text_muted: 0x4b5563,
     accent_cyan: 0x0284c7,
     accent_indigo: 0x4f46e5,
     accent_emerald: 0x059669,
@@ -163,23 +188,24 @@ const DAYLIGHT_LIGHT: Palette = Palette {
     status_ok: 0x16a34a,
     status_warn: 0xd97706,
     status_crit: 0xdc2626,
-    shadow_alpha: 0.08,
+    border_alpha: 0.35,
+    shadow_alpha: 0.05,
 };
 
 const PAPER_WARM: Palette = Palette {
     bg_base: 0xf5f0e6,
-    bg_sidebar: 0xebe4d6,
-    bg_panel: 0xfffdf8,
-    bg_panel_top: 0xfaf6ee,
-    bg_surface: 0xf6f1e7,
-    bg_elevated: 0xeae2d3,
-    bg_hover: 0xdfd5c2,
-    border: 0xd9cebc,
-    border_subtle: 0xe7dfd0,
-    border_highlight: 0xb2a48e,
+    bg_sidebar: 0xede6d8,
+    bg_panel: 0xfffdf9,
+    bg_panel_top: 0xfffdf9,
+    bg_surface: 0xf7f2e8,
+    bg_elevated: 0xebe3d4,
+    bg_hover: 0xe1d7c4,
+    border: 0xa89b86,
+    border_subtle: 0xd6cab6,
+    border_highlight: 0x78716c,
     text_primary: 0x1c1917,
-    text_secondary: 0x57534e,
-    text_muted: 0x78716c,
+    text_secondary: 0x44403c,
+    text_muted: 0x57534e,
     accent_cyan: 0x0f766e,
     accent_indigo: 0x4338ca,
     accent_emerald: 0x15803d,
@@ -189,7 +215,8 @@ const PAPER_WARM: Palette = Palette {
     status_ok: 0x15803d,
     status_warn: 0xc2410c,
     status_crit: 0xb91c1c,
-    shadow_alpha: 0.08,
+    border_alpha: 0.38,
+    shadow_alpha: 0.05,
 };
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
@@ -267,6 +294,11 @@ pub fn hsla_alpha(hex: u32, alpha: f32) -> Hsla {
     hsla
 }
 
+/// Unified low-opacity 1px hairline border color for cards and inner dividers.
+pub fn hairline_border() -> Hsla {
+    hsla_alpha(BORDER, active_palette().border_alpha)
+}
+
 /// Selects a semantic hex color based on utilization thresholds (70% warn, 85% critical).
 pub fn usage_hex(percent: f32, default_hex: u32) -> u32 {
     if percent >= 85.0 {
@@ -278,12 +310,22 @@ pub fn usage_hex(percent: f32, default_hex: u32) -> u32 {
     }
 }
 
-/// Returns a subtle vertical Oklab gradient for elevated dashboard cards.
+/// Flat card surface with a barely perceptible top-to-bottom elevation tint.
 pub fn panel_gradient() -> Background {
     linear_gradient(
         180.0,
-        linear_color_stop(hsla_alpha(BG_PANEL_TOP, 0.85), 0.0),
-        linear_color_stop(hsla_alpha(BG_PANEL, 0.98), 1.0),
+        linear_color_stop(hsla_alpha(BG_PANEL_TOP, 1.0), 0.0),
+        linear_color_stop(hsla_alpha(BG_PANEL, 1.0), 1.0),
+    )
+    .color_space(ColorSpace::Oklab)
+}
+
+/// Subtle metric-tinted gradient overlay used inside Overview hero cards.
+pub fn hero_tint_gradient(accent_hex: u32) -> Background {
+    linear_gradient(
+        135.0,
+        linear_color_stop(hsla_alpha(accent_hex, 0.08), 0.0),
+        linear_color_stop(hsla_alpha(BG_PANEL, 0.0), 0.65),
     )
     .color_space(ColorSpace::Oklab)
 }
@@ -308,7 +350,7 @@ pub fn area_fill_gradient(hex: u32, top_alpha: f32) -> Background {
     .color_space(ColorSpace::Oklab)
 }
 
-/// Returns a subtle ambient drop shadow adapted to the active theme.
+/// Returns a single soft ambient shadow layer adapted to the active theme.
 pub fn card_shadow() -> Vec<BoxShadow> {
     let alpha = active_palette().shadow_alpha;
     if alpha <= 0.001 {
@@ -316,8 +358,8 @@ pub fn card_shadow() -> Vec<BoxShadow> {
     }
     vec![BoxShadow {
         color: hsla_alpha(0x000000, alpha),
-        offset: point(px(0.0), px(6.0)),
-        blur_radius: px(18.0),
+        offset: point(px(0.0), px(4.0)),
+        blur_radius: px(12.0),
         spread_radius: px(-2.0),
     }]
 }
@@ -325,6 +367,25 @@ pub fn card_shadow() -> Vec<BoxShadow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn relative_luminance(rgb_hex: u32) -> f64 {
+        let comp = |shift: u32| -> f64 {
+            let v = ((rgb_hex >> shift) & 0xff) as f64 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * comp(16) + 0.7152 * comp(8) + 0.0722 * comp(0)
+    }
+
+    fn contrast_ratio(a: u32, b: u32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
 
     #[test]
     fn five_dashboard_themes_resolve_distinct_palettes_and_keep_raw_literals() {
@@ -350,7 +411,28 @@ mod tests {
         assert_eq!(resolve_hex(0x131e33), 0x131e33);
         assert_eq!(resolve_hex(0x16191f), 0x16191f);
 
-        // Reset to default theme after test.
         set_active(DashboardTheme::ObsidianDark);
+    }
+
+    #[test]
+    fn all_five_themes_meet_wcag_aa_contrast_across_surfaces() {
+        for theme in [
+            DashboardTheme::ObsidianDark,
+            DashboardTheme::OledBlack,
+            DashboardTheme::MidnightSlate,
+            DashboardTheme::DaylightLight,
+            DashboardTheme::PaperWarm,
+        ] {
+            let p = palette_for(theme);
+            for surface in [p.bg_base, p.bg_panel, p.bg_surface, p.bg_elevated] {
+                for text in [p.text_primary, p.text_secondary, p.text_muted] {
+                    let ratio = contrast_ratio(text, surface);
+                    assert!(
+                        ratio >= 4.5,
+                        "theme {theme:?}: contrast {ratio:.2} < 4.5 for text {text:#08x} on {surface:#08x}"
+                    );
+                }
+            }
+        }
     }
 }

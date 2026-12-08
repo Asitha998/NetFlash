@@ -122,98 +122,15 @@ pub fn run_daemon() {
     config::cleanup_old_exe();
 
     let initial_config = AppConfig::load();
-    let installed_exe = config::installed_exe_path();
-    let origin_file = config::portable_origin_file_path();
-    let version_file = config::installed_version_file_path();
-    let no_handoff = std::env::args().any(|arg| arg == "--no-handoff");
-    let current_exe = std::env::current_exe().ok();
-    let outside_installed = current_exe
-        .as_ref()
-        .is_some_and(|p| !config::is_same_exe_path(p, &installed_exe));
-    let needs_handoff = initial_config.launch_at_startup && !no_handoff && outside_installed;
-    let allow_handoff_overwrite = !needs_handoff
-        || config::should_handoff_overwrite_installed(
-            env!("CARGO_PKG_VERSION"),
-            &version_file,
-            &installed_exe,
-        );
-
-    let mut mutex_guard = match acquire_singleton_mutex() {
+    let _mutex_guard = match acquire_singleton_mutex() {
         SingletonState::Primary(guard) => guard,
         SingletonState::AlreadyRunning => {
-            let is_newer_binary = needs_handoff
-                && allow_handoff_overwrite
-                && current_exe
-                    .as_ref()
-                    .is_some_and(|cur| !config::files_identical(cur, &installed_exe));
-
-            if is_newer_binary {
-                if ipc::send_request(&IpcRequest::QuitDaemon).is_err() {
-                    let _ = ipc::send_request_to_legacy_pipe(&IpcRequest::QuitDaemon);
-                }
-                let mut acquired = None;
-                for _ in 0..30 {
-                    std::thread::sleep(Duration::from_millis(100));
-                    if let SingletonState::Primary(guard) = acquire_singleton_mutex() {
-                        acquired = Some(guard);
-                        break;
-                    }
-                }
-                match acquired {
-                    Some(guard) => guard,
-                    None => {
-                        if let Some(ref cur) = current_exe {
-                            let _ = config::install_to_appdata_with_metadata(
-                                cur,
-                                &installed_exe,
-                                env!("CARGO_PKG_VERSION"),
-                                &origin_file,
-                                &version_file,
-                            );
-                        }
-                        let _ = ipc::send_request(&IpcRequest::FocusDashboard);
-                        return;
-                    }
-                }
-            } else {
-                let _ = ipc::send_request(&IpcRequest::FocusDashboard);
-                return;
-            }
+            let _ = ipc::send_request(&IpcRequest::FocusDashboard);
+            return;
         }
     };
-
-    if needs_handoff {
-        let ready_to_launch = if allow_handoff_overwrite {
-            current_exe.as_ref().is_some_and(|cur| {
-                config::install_to_appdata_with_metadata(
-                    cur,
-                    &installed_exe,
-                    env!("CARGO_PKG_VERSION"),
-                    &origin_file,
-                    &version_file,
-                )
-                .is_ok()
-            }) && installed_exe.exists()
-        } else {
-            installed_exe.exists()
-        };
-
-        if ready_to_launch {
-            drop(mutex_guard);
-            if std::process::Command::new(&installed_exe)
-                .arg("--no-handoff")
-                .spawn()
-                .is_ok()
-            {
-                return;
-            }
-            mutex_guard = match acquire_singleton_mutex() {
-                SingletonState::Primary(guard) => guard,
-                SingletonState::AlreadyRunning => return,
-            };
-        }
-    }
-    let _mutex_guard = mutex_guard;
+    let _ = config::migrate_legacy_appdata(initial_config.launch_at_startup);
+    let _ = config::self_heal_startup_entry(initial_config.launch_at_startup);
     let history_file = config::history_path();
     let history = PersistentHistory::load_from_path(&history_file);
     let app_history_file = config::app_history_path();
