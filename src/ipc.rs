@@ -66,6 +66,7 @@ pub enum IpcRequest {
     GetHistory { range: HistoryRange },
     UpdateConfig(AppConfig),
     ResetAppHistory,
+    QuitDaemon,
 }
 
 /// Responses returned by the daemon Named Pipe server.
@@ -369,6 +370,12 @@ mod tests {
         assert!(matches!(
             serde_json::from_slice::<IpcRequest>(&reset_frame[4..]).expect("decode reset"),
             IpcRequest::ResetAppHistory
+        ));
+
+        let quit_frame = encode_frame(&IpcRequest::QuitDaemon).expect("encode quit");
+        assert!(matches!(
+            serde_json::from_slice::<IpcRequest>(&quit_frame[4..]).expect("decode quit"),
+            IpcRequest::QuitDaemon
         ));
     }
 

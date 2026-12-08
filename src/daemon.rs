@@ -114,20 +114,65 @@ impl LaunchThrottle {
 /// Runs the lightweight background daemon (zero GPUI / Direct3D initialization).
 pub fn run_daemon() {
     taskbar_widget::enable_per_monitor_dpi_v2();
+    config::cleanup_old_exe();
 
-    let _mutex_guard = match acquire_singleton_mutex() {
+    let initial_config = AppConfig::load();
+    let installed_exe = config::installed_exe_path();
+    let no_handoff = std::env::args().any(|arg| arg == "--no-handoff");
+    let current_exe = std::env::current_exe().ok();
+    let outside_installed = current_exe
+        .as_ref()
+        .is_some_and(|p| !config::is_same_exe_path(p, &installed_exe));
+    let needs_handoff = initial_config.launch_at_startup && !no_handoff && outside_installed;
+
+    let mut mutex_guard = match acquire_singleton_mutex() {
         SingletonState::Primary(guard) => guard,
         SingletonState::AlreadyRunning => {
-            let _ = ipc::send_request(&IpcRequest::FocusDashboard);
-            return;
+            let is_newer_binary = needs_handoff
+                && current_exe
+                    .as_ref()
+                    .is_some_and(|cur| !config::files_identical(cur, &installed_exe));
+
+            if is_newer_binary {
+                let _ = ipc::send_request(&IpcRequest::QuitDaemon);
+                let mut acquired = None;
+                for _ in 0..30 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if let SingletonState::Primary(guard) = acquire_singleton_mutex() {
+                        acquired = Some(guard);
+                        break;
+                    }
+                }
+                match acquired {
+                    Some(guard) => guard,
+                    None => {
+                        let _ = config::sync_windows_startup(true);
+                        let _ = ipc::send_request(&IpcRequest::FocusDashboard);
+                        return;
+                    }
+                }
+            } else {
+                let _ = ipc::send_request(&IpcRequest::FocusDashboard);
+                return;
+            }
         }
     };
 
-    let initial_config = AppConfig::load();
-    // Self-heal Run registry entry if the user moved or replaced netflash.exe.
-    if initial_config.launch_at_startup {
-        let _ = config::sync_windows_startup(true);
+    if needs_handoff && config::sync_windows_startup(true).is_ok() && installed_exe.exists() {
+        drop(mutex_guard);
+        if std::process::Command::new(&installed_exe)
+            .arg("--no-handoff")
+            .spawn()
+            .is_ok()
+        {
+            return;
+        }
+        mutex_guard = match acquire_singleton_mutex() {
+            SingletonState::Primary(guard) => guard,
+            SingletonState::AlreadyRunning => return,
+        };
     }
+    let _mutex_guard = mutex_guard;
     let history_file = config::history_path();
     let history = PersistentHistory::load_from_path(&history_file);
     let app_history_file = config::app_history_path();
@@ -488,7 +533,7 @@ pub fn run_daemon() {
                     guard.config.launch_at_startup
                 };
 
-                if clean_cfg.launch_at_startup != prev_startup || clean_cfg.launch_at_startup {
+                if clean_cfg.launch_at_startup != prev_startup {
                     if let Err(err) = config::sync_windows_startup(clean_cfg.launch_at_startup) {
                         return IpcResponse::Error(format!(
                             "Failed to update Windows startup entry: {err}"
@@ -523,6 +568,10 @@ pub fn run_daemon() {
                     guard.app_accum_tx = 0;
                 }
                 widget_hwnd.post_message(WM_APP_UPDATE_METRICS);
+                IpcResponse::Ok
+            }
+            IpcRequest::QuitDaemon => {
+                widget_hwnd.post_message(WM_APP_QUIT);
                 IpcResponse::Ok
             }
         });

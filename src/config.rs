@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -272,6 +272,122 @@ pub fn app_history_path() -> PathBuf {
     config_dir().join("app_history.jsonl")
 }
 
+/// Returns the persistent AppData executable path (`%LOCALAPPDATA%\NetFlash\netflash.exe`).
+pub fn installed_exe_path() -> PathBuf {
+    if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+        if !local_appdata.is_empty() {
+            return PathBuf::from(local_appdata)
+                .join("NetFlash")
+                .join("netflash.exe");
+        }
+    }
+    config_dir().join("netflash.exe")
+}
+
+/// Removes any leftover `.exe.old` swap file created during an in-place update.
+pub fn cleanup_old_exe() {
+    let old = installed_exe_path().with_extension("exe.old");
+    if old.exists() {
+        let _ = fs::remove_file(old);
+    }
+}
+
+fn normalize_exe_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(ToString::to_string))
+        .unwrap_or_else(|| raw.into_owned());
+    let unified = stripped.replace('/', "\\");
+    let trimmed = unified.trim_end_matches('\\');
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Returns `true` when two paths refer to the same executable location.
+pub fn is_same_exe_path(a: &Path, b: &Path) -> bool {
+    normalize_exe_path(a) == normalize_exe_path(b)
+}
+
+fn read_chunk_full(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+/// Returns `true` if `a` and `b` both exist and have identical byte contents.
+pub fn files_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(mut fa), Ok(mut fb)) = (File::open(a), File::open(b)) else {
+        return false;
+    };
+    let (Ok(ma), Ok(mb)) = (fa.metadata(), fb.metadata()) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+
+    let mut buf_a = vec![0_u8; 64 * 1024];
+    let mut buf_b = vec![0_u8; 64 * 1024];
+    loop {
+        let Ok(na) = read_chunk_full(&mut fa, &mut buf_a) else {
+            return false;
+        };
+        let Ok(nb) = read_chunk_full(&mut fb, &mut buf_b) else {
+            return false;
+        };
+        if na != nb || buf_a[..na] != buf_b[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
+}
+
+/// Copies `src` to `dst` safely, rotating any existing binary to `.exe.old`.
+pub fn install_to_appdata_from(src: &Path, dst: &Path) -> io::Result<()> {
+    if is_same_exe_path(src, dst) || files_identical(src, dst) {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let new_tmp = dst.with_extension("exe.new");
+    let old_tmp = dst.with_extension("exe.old");
+    let _ = fs::remove_file(&new_tmp);
+    let _ = fs::remove_file(&old_tmp);
+
+    fs::copy(src, &new_tmp)?;
+    if dst.exists() {
+        if let Err(err) = fs::rename(dst, &old_tmp) {
+            let _ = fs::remove_file(&new_tmp);
+            return Err(err);
+        }
+    }
+    if let Err(err) = fs::rename(&new_tmp, dst) {
+        if old_tmp.exists() && !dst.exists() {
+            let _ = fs::rename(&old_tmp, dst);
+        }
+        let _ = fs::remove_file(&new_tmp);
+        return Err(err);
+    }
+    let _ = fs::remove_file(&old_tmp);
+    Ok(())
+}
+
 /// Formats an executable path into a clean quoted command line for Windows Run entries.
 pub fn format_startup_command(exe_path: &Path) -> String {
     let raw = exe_path.to_string_lossy();
@@ -318,8 +434,10 @@ pub fn sync_windows_startup(enabled: bool) -> io::Result<()> {
     }
 
     let result = if enabled {
-        let exe_path = std::env::current_exe()?;
-        let command = format_startup_command(&exe_path);
+        let current_exe = std::env::current_exe()?;
+        let target_exe = installed_exe_path();
+        install_to_appdata_from(&current_exe, &target_exe)?;
+        let command = format_startup_command(&target_exe);
         let mut wide: Vec<u16> = command.encode_utf16().collect();
         wide.push(0);
         let byte_len = (wide.len() * core::mem::size_of::<u16>()) as u32;
@@ -542,5 +660,41 @@ mod tests {
 
         let unc = format_startup_command(Path::new(r"\\?\UNC\server\share\netflash.exe"));
         assert_eq!(unc, r#""\\server\share\netflash.exe""#);
+    }
+
+    #[test]
+    fn appdata_install_copies_skips_identical_and_updates_when_changed() {
+        let dir = std::env::temp_dir().join(format!("netflash_install_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let src_v1 = dir.join("downloads_v1.exe");
+        let src_v2 = dir.join("downloads_v2.exe");
+        let dst = dir.join("installed").join("netflash.exe");
+
+        fs::write(&src_v1, b"binary-v1-payload").expect("write v1");
+        fs::write(&src_v2, b"binary-v2-updated-payload").expect("write v2");
+
+        // Initial install
+        install_to_appdata_from(&src_v1, &dst).expect("install v1");
+        assert!(files_identical(&src_v1, &dst));
+
+        // Identical source is a no-op
+        install_to_appdata_from(&src_v1, &dst).expect("skip unchanged");
+        assert_eq!(fs::read(&dst).expect("read dst"), b"binary-v1-payload");
+
+        // Newer binary updates dst atomically and cleans up temp files
+        install_to_appdata_from(&src_v2, &dst).expect("update v2");
+        assert!(files_identical(&src_v2, &dst));
+        assert!(!dst.with_extension("exe.new").exists());
+        assert!(!dst.with_extension("exe.old").exists());
+
+        // Path equivalence normalizes verbatim prefix and slashes
+        assert!(is_same_exe_path(
+            Path::new(r"\\?\C:/Users/Alice/AppData/Local/NetFlash/netflash.exe"),
+            Path::new(r"C:\Users\Alice\AppData\Local\NetFlash\netflash.exe"),
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
