@@ -1864,14 +1864,14 @@ mod tests {
         assert_eq!(rolled_entries.len(), MAX_APPS_PER_BUCKET);
 
         // Tail apps 1..=27 (27 apps) fold into "Other"; total rx for 1..=27 is 100 * (27*28/2) = 37800.
-        let (_, &(other_cur_rx, other_cur_tx)) = cur_entries
+        let &(_, &(other_cur_rx, other_cur_tx)) = cur_entries
             .iter()
             .find(|((_, app), _)| app == OTHER_APP_NAME)
             .expect("cur bucket should contain Other");
         assert_eq!(other_cur_rx, 37_800);
         assert_eq!(other_cur_tx, 27);
 
-        let (_, &(other_old_rx, other_old_tx)) = rolled_entries
+        let &(_, &(other_old_rx, other_old_tx)) = rolled_entries
             .iter()
             .find(|((_, app), _)| app == OTHER_APP_NAME)
             .expect("rolled bucket should contain Other");
