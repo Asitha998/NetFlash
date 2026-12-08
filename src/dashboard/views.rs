@@ -3046,7 +3046,7 @@ fn segmented_option(
 fn option_row(
     stacked: bool,
     title: &'static str,
-    subtitle: &'static str,
+    subtitle: impl Into<SharedString>,
     controls: impl IntoElement,
 ) -> impl IntoElement {
     let label_block = div()
@@ -3064,7 +3064,7 @@ fn option_row(
             div()
                 .text_xs()
                 .text_color(theme::color(theme::TEXT_MUTED))
-                .child(subtitle),
+                .child(subtitle.into()),
         );
 
     if stacked {
