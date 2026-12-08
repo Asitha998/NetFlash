@@ -129,8 +129,8 @@ mod win_pipe {
     use core::fmt::Write as _;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError,
+        HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::{
         ACL, ACCESS_ALLOWED_ACE, AddAccessAllowedAce, CreateWellKnownSid, GetLengthSid,
@@ -140,17 +140,20 @@ mod win_pipe {
         TOKEN_USER, TokenUser, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FlushFileBuffers,
-        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     };
+    use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-        PeekNamedPipe, WaitNamedPipeW,
+        WaitNamedPipeW,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, WaitForSingleObject,
+    };
 
-    const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+    const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(2);
     // Win32 ABI revision constants from <winnt.h> (avoid requiring Win32_System_SystemServices).
     const WIN32_ACL_REVISION: u32 = 2;
     const WIN32_SECURITY_DESCRIPTOR_REVISION: u32 = 1;
@@ -354,45 +357,10 @@ mod win_pipe {
         Ok(())
     }
 
-    fn read_exact_handle(
-        handle: HANDLE,
-        dst: &mut [u8],
-        deadline_and_stop: Option<(Instant, &AtomicBool)>,
-    ) -> Result<(), String> {
+    fn read_exact_blocking(handle: HANDLE, dst: &mut [u8]) -> Result<(), String> {
         let mut offset = 0;
         while offset < dst.len() {
-            let max_want = (dst.len() - offset).min(u32::MAX as usize) as u32;
-            let want = if let Some((deadline, stop_flag)) = deadline_and_stop {
-                let mut avail: u32 = 0;
-                let peek_ok = unsafe {
-                    PeekNamedPipe(
-                        handle,
-                        core::ptr::null_mut(),
-                        0,
-                        core::ptr::null_mut(),
-                        &mut avail,
-                        core::ptr::null_mut(),
-                    )
-                };
-                if peek_ok == 0 {
-                    let err = unsafe { GetLastError() };
-                    return Err(format!("PeekNamedPipe failed (win32 error {err})"));
-                }
-                if avail == 0 {
-                    if stop_flag.load(Ordering::Acquire) {
-                        return Err("IPC pipe server shutting down".to_string());
-                    }
-                    if Instant::now() >= deadline {
-                        return Err("IPC client read timed out".to_string());
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                    continue;
-                }
-                max_want.min(avail)
-            } else {
-                max_want
-            };
-
+            let want = (dst.len() - offset).min(u32::MAX as usize) as u32;
             let mut got: u32 = 0;
             let ok = unsafe {
                 ReadFile(
@@ -412,23 +380,206 @@ mod win_pipe {
         Ok(())
     }
 
-    fn read_frame_handle(
-        handle: HANDLE,
-        timeout_and_stop: Option<(Duration, &AtomicBool)>,
-    ) -> Result<Vec<u8>, String> {
-        let deadline_and_stop =
-            timeout_and_stop.map(|(timeout, stop)| (Instant::now() + timeout, stop));
+    fn read_frame_blocking(handle: HANDLE) -> Result<Vec<u8>, String> {
         let mut header = [0_u8; 4];
-        read_exact_handle(handle, &mut header, deadline_and_stop)?;
+        read_exact_blocking(handle, &mut header)?;
         let len = decode_frame_len(header)?;
         let mut payload = vec![0_u8; len];
-        read_exact_handle(handle, &mut payload, deadline_and_stop)?;
+        read_exact_blocking(handle, &mut payload)?;
         Ok(payload)
     }
 
-    fn send_request_to_pipe(pipe_w: &[u16], req: &IpcRequest) -> Result<IpcResponse, String> {
-        let req_frame = encode_frame(req)?;
+    fn wait_overlapped(
+        pipe: HANDLE,
+        event: HANDLE,
+        ov: &mut OVERLAPPED,
+        deadline: Option<Instant>,
+        stop_flag: &AtomicBool,
+    ) -> Result<u32, String> {
+        loop {
+            if stop_flag.load(Ordering::Acquire) {
+                let mut discarded: u32 = 0;
+                unsafe {
+                    CancelIo(pipe);
+                    GetOverlappedResult(pipe, ov, &mut discarded, 1);
+                }
+                return Err("IPC pipe server shutting down".to_string());
+            }
 
+            let wait_ms = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        let mut discarded: u32 = 0;
+                        unsafe {
+                            CancelIo(pipe);
+                            GetOverlappedResult(pipe, ov, &mut discarded, 1);
+                        }
+                        return Err("IPC overlapped I/O timed out".to_string());
+                    }
+                    dl.saturating_duration_since(now)
+                        .as_millis()
+                        .clamp(1, 100) as u32
+                }
+                None => 100,
+            };
+
+            let wait_rc = unsafe { WaitForSingleObject(event, wait_ms) };
+            if wait_rc == WAIT_OBJECT_0 {
+                let mut transferred: u32 = 0;
+                let ok = unsafe { GetOverlappedResult(pipe, ov, &mut transferred, 0) };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    return Err(format!("GetOverlappedResult failed (win32 error {err})"));
+                }
+                return Ok(transferred);
+            }
+        }
+    }
+
+    fn connect_pipe_overlapped(pipe: HANDLE, event: HANDLE, stop_flag: &AtomicBool) -> bool {
+        unsafe {
+            ResetEvent(event);
+        }
+        let mut ov: OVERLAPPED = unsafe { core::mem::zeroed() };
+        ov.hEvent = event;
+        let rc = unsafe { ConnectNamedPipe(pipe, &mut ov) };
+        if rc != 0 {
+            return true;
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_PIPE_CONNECTED {
+            return true;
+        }
+        if err != ERROR_IO_PENDING {
+            return false;
+        }
+        match wait_overlapped(pipe, event, &mut ov, None, stop_flag) {
+            Ok(_) => true,
+            Err(_) => unsafe { GetLastError() == ERROR_PIPE_CONNECTED },
+        }
+    }
+
+    fn read_exact_overlapped(
+        pipe: HANDLE,
+        event: HANDLE,
+        dst: &mut [u8],
+        deadline: Instant,
+        stop_flag: &AtomicBool,
+    ) -> Result<(), String> {
+        let mut offset = 0;
+        while offset < dst.len() {
+            let want = (dst.len() - offset).min(u32::MAX as usize) as u32;
+            unsafe {
+                ResetEvent(event);
+            }
+            let mut ov: OVERLAPPED = unsafe { core::mem::zeroed() };
+            ov.hEvent = event;
+            let mut got: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    pipe,
+                    dst[offset..].as_mut_ptr().cast(),
+                    want,
+                    &mut got,
+                    &mut ov,
+                )
+            };
+            let transferred = if ok != 0 {
+                got
+            } else {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_IO_PENDING {
+                    return Err(format!("ReadFile failed (win32 error {err})"));
+                }
+                wait_overlapped(pipe, event, &mut ov, Some(deadline), stop_flag)?
+            };
+            if transferred == 0 {
+                return Err("IPC pipe closed unexpectedly".to_string());
+            }
+            offset += transferred as usize;
+        }
+        Ok(())
+    }
+
+    fn write_all_overlapped(
+        pipe: HANDLE,
+        event: HANDLE,
+        bytes: &[u8],
+        deadline: Instant,
+        stop_flag: &AtomicBool,
+    ) -> Result<(), String> {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let want = (bytes.len() - offset).min(u32::MAX as usize) as u32;
+            unsafe {
+                ResetEvent(event);
+            }
+            let mut ov: OVERLAPPED = unsafe { core::mem::zeroed() };
+            ov.hEvent = event;
+            let mut written: u32 = 0;
+            let ok = unsafe {
+                WriteFile(
+                    pipe,
+                    bytes[offset..].as_ptr().cast(),
+                    want,
+                    &mut written,
+                    &mut ov,
+                )
+            };
+            let transferred = if ok != 0 {
+                written
+            } else {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_IO_PENDING {
+                    return Err(format!("WriteFile failed (win32 error {err})"));
+                }
+                wait_overlapped(pipe, event, &mut ov, Some(deadline), stop_flag)?
+            };
+            if transferred == 0 {
+                return Err("WriteFile transferred 0 bytes".to_string());
+            }
+            offset += transferred as usize;
+        }
+        Ok(())
+    }
+
+    /// Waits up to `deadline` for a client to read the reply and close its end, without hanging
+    /// on synchronous `FlushFileBuffers` if the client never reads.
+    fn wait_client_drain_overlapped(
+        pipe: HANDLE,
+        event: HANDLE,
+        deadline: Instant,
+        stop_flag: &AtomicBool,
+    ) {
+        let mut probe = [0_u8; 1];
+        unsafe {
+            ResetEvent(event);
+        }
+        let mut ov: OVERLAPPED = unsafe { core::mem::zeroed() };
+        ov.hEvent = event;
+        let mut got: u32 = 0;
+        let ok = unsafe { ReadFile(pipe, probe.as_mut_ptr().cast(), 1, &mut got, &mut ov) };
+        if ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING {
+            let _ = wait_overlapped(pipe, event, &mut ov, Some(deadline), stop_flag);
+        }
+    }
+
+    fn read_frame_overlapped(
+        pipe: HANDLE,
+        event: HANDLE,
+        deadline: Instant,
+        stop_flag: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
+        let mut header = [0_u8; 4];
+        read_exact_overlapped(pipe, event, &mut header, deadline, stop_flag)?;
+        let len = decode_frame_len(header)?;
+        let mut payload = vec![0_u8; len];
+        read_exact_overlapped(pipe, event, &mut payload, deadline, stop_flag)?;
+        Ok(payload)
+    }
+
+    fn open_client_pipe(pipe_w: &[u16]) -> Result<HANDLE, String> {
         let mut handle = unsafe {
             CreateFileW(
                 pipe_w.as_ptr(),
@@ -465,10 +616,16 @@ mod win_pipe {
             let err = unsafe { GetLastError() };
             return Err(format!("daemon pipe unavailable (win32 error {err})"));
         }
+        Ok(handle)
+    }
+
+    fn send_request_to_pipe(pipe_w: &[u16], req: &IpcRequest) -> Result<IpcResponse, String> {
+        let req_frame = encode_frame(req)?;
+        let handle = open_client_pipe(pipe_w)?;
         let _guard = HandleGuard(handle);
 
         write_all_handle(handle, &req_frame)?;
-        let resp_bytes = read_frame_handle(handle, None)?;
+        let resp_bytes = read_frame_blocking(handle)?;
         serde_json::from_slice::<IpcResponse>(&resp_bytes)
             .map_err(|e| format!("invalid IPC response: {e}"))
     }
@@ -484,8 +641,8 @@ mod win_pipe {
         send_request_to_pipe(&pipe_w, req)
     }
 
-    pub fn wake_pipe_server() {
-        let pipe_w = to_wide_null(pipe_name());
+    fn wake_pipe_at(target_pipe: &str) {
+        let pipe_w = to_wide_null(target_pipe);
         let handle = unsafe {
             CreateFileW(
                 pipe_w.as_ptr(),
@@ -504,20 +661,40 @@ mod win_pipe {
         }
     }
 
+    pub fn wake_pipe_server() {
+        wake_pipe_at(pipe_name());
+    }
+
     pub fn run_pipe_server<F>(stop_flag: Arc<AtomicBool>, handler: F)
     where
         F: Fn(IpcRequest) -> IpcResponse + Send + 'static,
     {
-        let pipe_w = to_wide_null(pipe_name());
+        run_pipe_server_on(pipe_name(), stop_flag, SERVER_IO_TIMEOUT, handler);
+    }
+
+    fn run_pipe_server_on<F>(
+        target_pipe: &str,
+        stop_flag: Arc<AtomicBool>,
+        io_timeout: Duration,
+        handler: F,
+    ) where
+        F: Fn(IpcRequest) -> IpcResponse + Send + 'static,
+    {
+        let pipe_w = to_wide_null(target_pipe);
         let Some(pipe_security) = PipeSecurity::new() else {
             return;
         };
+        let event = unsafe { CreateEventW(core::ptr::null(), 1, 0, core::ptr::null()) };
+        if event.is_null() || event == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let _event_guard = HandleGuard(event);
 
         while !stop_flag.load(Ordering::Acquire) {
             let pipe = unsafe {
                 CreateNamedPipeW(
                     pipe_w.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     PIPE_UNLIMITED_INSTANCES,
                     65_536,
@@ -532,13 +709,7 @@ mod win_pipe {
                 continue;
             }
 
-            let connected_raw = unsafe { ConnectNamedPipe(pipe, core::ptr::null_mut()) };
-            let connected = if connected_raw != 0 {
-                true
-            } else {
-                unsafe { GetLastError() == ERROR_PIPE_CONNECTED }
-            };
-
+            let connected = connect_pipe_overlapped(pipe, event, &stop_flag);
             if stop_flag.load(Ordering::Acquire) {
                 unsafe {
                     DisconnectNamedPipe(pipe);
@@ -548,17 +719,26 @@ mod win_pipe {
             }
 
             if connected {
+                let read_deadline = Instant::now() + io_timeout;
                 if let Ok(req_bytes) =
-                    read_frame_handle(pipe, Some((SERVER_READ_TIMEOUT, &stop_flag)))
+                    read_frame_overlapped(pipe, event, read_deadline, &stop_flag)
                 {
                     let response = match serde_json::from_slice::<IpcRequest>(&req_bytes) {
                         Ok(req) => handler(req),
                         Err(err) => IpcResponse::Error(format!("bad IPC request: {err}")),
                     };
                     if let Ok(resp_frame) = encode_frame(&response) {
-                        let _ = write_all_handle(pipe, &resp_frame);
-                        unsafe {
-                            FlushFileBuffers(pipe);
+                        let write_deadline = Instant::now() + io_timeout;
+                        if write_all_overlapped(
+                            pipe,
+                            event,
+                            &resp_frame,
+                            write_deadline,
+                            &stop_flag,
+                        )
+                        .is_ok()
+                        {
+                            wait_client_drain_overlapped(pipe, event, write_deadline, &stop_flag);
                         }
                     }
                 }
@@ -574,6 +754,61 @@ mod win_pipe {
     #[cfg(test)]
     pub(super) fn test_pipe_security_initializes() -> bool {
         PipeSecurity::new().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_stalled_reader_does_not_freeze_server() {
+        let test_pipe = format!(r"\\.\pipe\NetFlashStalledReplyTest-{}", std::process::id());
+        let pipe_w = to_wide_null(&test_pipe);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_for_server = Arc::clone(&stop_flag);
+
+        let server_pipe = test_pipe.clone();
+        let server_handle = std::thread::spawn(move || {
+            run_pipe_server_on(
+                &server_pipe,
+                stop_for_server,
+                Duration::from_millis(350),
+                |req| match req {
+                    IpcRequest::ResetAppHistory => IpcResponse::Error("X".repeat(131_072)),
+                    _ => IpcResponse::Ok,
+                },
+            );
+        });
+
+        let open_deadline = Instant::now() + Duration::from_secs(3);
+        let stalled_client = loop {
+            match open_client_pipe(&pipe_w) {
+                Ok(h) => break h,
+                Err(err) if Instant::now() < open_deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = err;
+                }
+                Err(err) => panic!("failed to connect stalled client: {err}"),
+            }
+        };
+        let _stalled_guard = HandleGuard(stalled_client);
+        let req_bytes = encode_frame(&IpcRequest::ResetAppHistory).expect("encode stalled req");
+        write_all_handle(stalled_client, &req_bytes).expect("send stalled req");
+        // Intentionally never read the 128 KB reply from `stalled_client`.
+
+        let start = Instant::now();
+        let second_deadline = Instant::now() + Duration::from_secs(3);
+        let second_resp = loop {
+            match send_request_to_pipe(&pipe_w, &IpcRequest::FocusDashboard) {
+                Ok(resp) => break resp,
+                Err(_) if Instant::now() < second_deadline => {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                Err(err) => panic!("second client blocked or failed: {err}"),
+            }
+        };
+        assert!(matches!(second_resp, IpcResponse::Ok));
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        stop_flag.store(true, Ordering::Release);
+        wake_pipe_at(&test_pipe);
+        server_handle.join().expect("join test pipe server");
     }
 }
 
@@ -673,5 +908,11 @@ mod tests {
         let resolved = pipe_name();
         assert!(resolved.starts_with(r"\\.\pipe\NetFlashTelemetry-S-1-"));
         assert!(win_pipe::test_pipe_security_initializes());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stalled_reader_times_out_and_server_continues_serving() {
+        win_pipe::test_stalled_reader_does_not_freeze_server();
     }
 }

@@ -1,3 +1,4 @@
+mod app_icons;
 mod charts;
 mod theme;
 mod views;
@@ -40,6 +41,7 @@ pub struct NetFlashDashboard {
     pub(super) connected_to_daemon: bool,
     pub(super) status_message: Option<(SharedString, bool)>,
     pub(super) focus_handle: FocusHandle,
+    pub(super) icon_cache: app_icons::AppIconCache,
     fallback_collector: Arc<Mutex<TelemetryCollector>>,
     tick_count: u64,
 }
@@ -96,11 +98,50 @@ impl NetFlashDashboard {
             connected_to_daemon: connected,
             status_message: None,
             focus_handle: cx.focus_handle(),
+            icon_cache: app_icons::AppIconCache::new(),
             fallback_collector,
             tick_count: 0,
         };
+        view.enqueue_missing_icons(cx);
         view.start_live_loop(cx);
         view
+    }
+
+    /// Lazily extracts missing 20px icons off the UI thread for rows visible in the active tab.
+    pub(super) fn enqueue_missing_icons(&mut self, cx: &mut Context<Self>) {
+        let visible_apps = match self.active_tab {
+            DashboardTab::Overview => self.live.top_apps.as_slice(),
+            DashboardTab::History => self
+                .history
+                .as_ref()
+                .map(|h| h.app_usage.as_slice())
+                .unwrap_or(&[]),
+            DashboardTab::Settings => &[],
+        };
+        let pending = self.icon_cache.collect_pending(visible_apps);
+        if pending.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    pending
+                        .into_iter()
+                        .map(|path| {
+                            let img = app_icons::extract_exe_icon_image(&path);
+                            (path, img)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.icon_cache.finish_batch(results);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn start_live_loop(&mut self, cx: &mut Context<Self>) {
@@ -164,6 +205,7 @@ impl NetFlashDashboard {
                         view.config = snap.config.clone();
                         view.live = snap;
                         view.tick_count = view.tick_count.wrapping_add(1);
+                        view.enqueue_missing_icons(cx);
                         let do_hist = tab == DashboardTab::History && view.tick_count % 3 == 0;
                         cx.notify();
                         do_hist
@@ -188,6 +230,7 @@ impl NetFlashDashboard {
 
                     let _ = this.update(cx, |view, cx| {
                         view.history = Some(hist_payload);
+                        view.enqueue_missing_icons(cx);
                         cx.notify();
                     });
                 }
@@ -201,6 +244,7 @@ impl NetFlashDashboard {
         if tab == DashboardTab::History {
             self.fetch_history_async(cx);
         }
+        self.enqueue_missing_icons(cx);
         cx.notify();
     }
 
@@ -230,6 +274,7 @@ impl NetFlashDashboard {
             let _ = this.update(cx, |view, cx| {
                 view.history = Some(payload.0);
                 view.connected_to_daemon = payload.1;
+                view.enqueue_missing_icons(cx);
                 cx.notify();
             });
         })

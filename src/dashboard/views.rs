@@ -1,4 +1,9 @@
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
+use std::sync::Arc;
+
+use gpui::{
+    AnyElement, Context, FontWeight, Image, ImageSource, ObjectFit, SharedString, div, img,
+    prelude::*, px,
+};
 
 use crate::app_tracker::{AppTrackingMode, AppUsageEntry};
 use crate::config::{
@@ -385,7 +390,7 @@ impl NetFlashDashboard {
         )
     }
 
-    pub(super) fn render_overview(&self, viewport_w: f32) -> impl IntoElement {
+    pub(super) fn render_overview(&mut self, viewport_w: f32) -> impl IntoElement {
         let compact = viewport_w > 0.0 && viewport_w < 1040.0;
         let narrow = viewport_w > 0.0 && viewport_w < 860.0;
 
@@ -428,7 +433,15 @@ impl NetFlashDashboard {
             .max(1);
         let mut live_app_rows: Vec<AnyElement> = Vec::with_capacity(top_apps.len().min(8));
         for app in top_apps.iter().take(8) {
-            live_app_rows.push(app_usage_row(app, max_app_bytes, unit, true, compact));
+            let icon = self.icon_cache.get(app.exe_path.as_deref());
+            live_app_rows.push(app_usage_row(
+                app,
+                max_app_bytes,
+                unit,
+                true,
+                compact,
+                icon,
+            ));
         }
 
         let mut adapter_rows: Vec<AnyElement> = Vec::with_capacity(adapters.len());
@@ -691,7 +704,7 @@ impl NetFlashDashboard {
     }
 
     pub(super) fn render_history(
-        &self,
+        &mut self,
         viewport_w: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -725,7 +738,15 @@ impl NetFlashDashboard {
             .max(1);
         let mut history_app_rows: Vec<AnyElement> = Vec::with_capacity(app_usage.len());
         for app in app_usage {
-            history_app_rows.push(app_usage_row(app, max_app_total, unit, false, compact));
+            let icon = self.icon_cache.get(app.exe_path.as_deref());
+            history_app_rows.push(app_usage_row(
+                app,
+                max_app_total,
+                unit,
+                false,
+                compact,
+                icon,
+            ));
         }
 
         let range_title = match range {
@@ -2138,21 +2159,55 @@ fn app_table_container(
         .children(rows)
 }
 
+fn plain_default_app_icon() -> AnyElement {
+    div()
+        .size(px(20.0))
+        .rounded_sm()
+        .bg(theme::color(theme::BG_SURFACE))
+        .border_1()
+        .border_color(theme::color(theme::BORDER_HIGHLIGHT))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(
+            div()
+                .w_full()
+                .h(px(5.0))
+                .bg(theme::color_alpha(theme::TEXT_MUTED, 90)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(theme::color_alpha(theme::TEXT_MUTED, 110)),
+                ),
+        )
+        .into_any_element()
+}
+
 fn app_usage_row(
     app: &AppUsageEntry,
     max_total_bytes: u64,
     unit: RateUnit,
     show_live_rates: bool,
     compact: bool,
+    icon: Option<Arc<Image>>,
 ) -> AnyElement {
     let combined = app.total_rx_bytes.saturating_add(app.total_tx_bytes);
     let share_pct = ((combined as f64 / max_total_bytes.max(1) as f64) * 100.0) as f32;
-    let initial = app
-        .name
-        .chars()
-        .find(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase().to_string())
-        .unwrap_or_else(|| "A".to_string());
+    let icon_content = match icon {
+        Some(image) => img(ImageSource::Image(image))
+            .size(px(20.0))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        None => plain_default_app_icon(),
+    };
 
     div()
         .w_full()
@@ -2185,10 +2240,7 @@ fn app_usage_row(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::color(theme::ACCENT_CYAN))
-                        .child(initial),
+                        .child(icon_content),
                 )
                 .child(
                     div()

@@ -15,7 +15,11 @@ const MAX_PID_SLOTS: usize = 128;
 const MAX_ESTATS_SLOTS: usize = 256;
 const MAX_SANE_ESTATS_COUNTER: u64 = 1_u64 << 46; // 64 TiB ceiling for a single socket
 const MAX_SANE_SINGLE_TICK_DELTA: u64 = 10_u64 * 1024 * 1024 * 1024; // 10 GiB max single tick
-const MAX_SANE_APP_RECORD_BYTES: u64 = 4_u64 * 1024 * 1024 * 1024 * 1024; // 4 TiB ceiling (rejects u64::MAX sentinels while keeping daily rollups)
+const MAX_SANE_HOURLY_APP_BYTES: u64 = 200_u64 * 1024 * 1024 * 1024; // 200 GiB/hr ceiling for recent hourly records
+const MAX_SANE_DAILY_APP_BYTES: u64 = 4_u64 * 1024 * 1024 * 1024 * 1024; // 4 TiB/day ceiling for rolled-up daily records
+const MAX_APPS_PER_BUCKET: usize = 64;
+const OTHER_APP_NAME: &str = "Other";
+const MAX_EXE_PATH_LEN: usize = 260;
 
 /// Live accuracy mode of per-application network tracking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +82,8 @@ pub struct AppUsageEntry {
     pub tx_bps: u64,
     pub total_rx_bytes: u64,
     pub total_tx_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<String>,
 }
 
 /// Compact stack-allocated row passed to the Win32 taskbar hover flyout.
@@ -95,6 +101,7 @@ struct PidSlot {
     seen_tick: u32,
     pid: u32,
     name: ArrayString<48>,
+    exe_path: ArrayString<MAX_EXE_PATH_LEN>,
     prev_read_io: u64,
     prev_write_io: u64,
     estats_rx_delta: u64,
@@ -112,6 +119,7 @@ impl Default for PidSlot {
             seen_tick: 0,
             pid: 0,
             name: ArrayString::new(),
+            exe_path: ArrayString::new(),
             prev_read_io: 0,
             prev_write_io: 0,
             estats_rx_delta: 0,
@@ -143,6 +151,7 @@ struct EstatsSlot {
 #[derive(Clone, Debug, Default)]
 struct AppAccum {
     name: String,
+    exe_path: Option<String>,
     active_connections: u32,
     rx_bps: u64,
     tx_bps: u64,
@@ -379,11 +388,16 @@ impl AppNetworkTracker {
                     key.to_string(),
                     AppAccum {
                         name: key.to_string(),
+                        exe_path: (!slot.exe_path.is_empty())
+                            .then(|| slot.exe_path.as_str().to_string()),
                         ..AppAccum::default()
                     },
                 );
             }
             if let Some(app) = self.apps.get_mut(key) {
+                if app.exe_path.is_none() && !slot.exe_path.is_empty() {
+                    app.exe_path = Some(slot.exe_path.as_str().to_string());
+                }
                 app.active_connections = app.active_connections.saturating_add(total_conns);
                 app.session_rx_bytes = app.session_rx_bytes.saturating_add(rx_bytes);
                 app.session_tx_bytes = app.session_tx_bytes.saturating_add(tx_bytes);
@@ -435,6 +449,7 @@ impl AppNetworkTracker {
                 tx_bps: a.tx_bps,
                 total_rx_bytes: a.session_rx_bytes,
                 total_tx_bytes: a.session_tx_bytes,
+                exe_path: a.exe_path.clone(),
             })
             .collect();
 
@@ -529,20 +544,25 @@ impl AppNetworkTracker {
         }
 
         let idx = free_idx.unwrap_or(oldest_idx);
-        let name = self.resolve_pid_name_cached(pid, tick);
+        let (name, exe_path) = self.resolve_pid_name_cached(pid, tick);
         self.pid_slots[idx] = PidSlot {
             active: true,
             seen_tick: tick,
             pid,
             name,
+            exe_path,
             ..PidSlot::default()
         };
         Some(idx)
     }
 
-    fn resolve_pid_name_cached(&mut self, pid: u32, tick: u32) -> ArrayString<48> {
-        if let Some(name) = resolve_pid_name_direct(pid) {
-            return name;
+    fn resolve_pid_name_cached(
+        &mut self,
+        pid: u32,
+        tick: u32,
+    ) -> (ArrayString<48>, ArrayString<MAX_EXE_PATH_LEN>) {
+        if let Some(resolved) = resolve_pid_name_direct(pid) {
+            return resolved;
         }
         #[cfg(windows)]
         {
@@ -551,12 +571,12 @@ impl AppNetworkTracker {
                 self.toolhelp_tick = tick;
             }
             if let Ok(pos) = self.toolhelp_cache.binary_search_by_key(&pid, |&(p, _)| p) {
-                return self.toolhelp_cache[pos].1;
+                return (self.toolhelp_cache[pos].1, ArrayString::new());
             }
         }
         let mut fallback = ArrayString::<48>::new();
         let _ = write!(fallback, "pid-{pid}");
-        fallback
+        (fallback, ArrayString::new())
     }
 
     fn record_estats_sample(&mut self, conn_hash: u64, in_bytes: u64, out_bytes: u64, tick: u32) -> (u64, u64) {
@@ -952,7 +972,7 @@ fn estats_rw_is_enabled(rw: &windows_sys::Win32::NetworkManagement::IpHelper::TC
 }
 
 #[cfg(windows)]
-fn resolve_pid_name_direct(pid: u32) -> Option<ArrayString<48>> {
+fn resolve_pid_name_direct(pid: u32) -> Option<(ArrayString<48>, ArrayString<MAX_EXE_PATH_LEN>)> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -961,11 +981,11 @@ fn resolve_pid_name_direct(pid: u32) -> Option<ArrayString<48>> {
     let mut out = ArrayString::<48>::new();
     if pid == 0 {
         let _ = out.try_push_str("System Idle");
-        return Some(out);
+        return Some((out, ArrayString::new()));
     }
     if pid == 4 {
         let _ = out.try_push_str("System");
-        return Some(out);
+        return Some((out, ArrayString::new()));
     }
 
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -989,8 +1009,16 @@ fn resolve_pid_name_direct(pid: u32) -> Option<ArrayString<48>> {
                     break;
                 }
             }
+            let mut full_path = ArrayString::<MAX_EXE_PATH_LEN>::new();
+            for ch in char::decode_utf16(slice.iter().copied()) {
+                let c = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+                if full_path.try_push(c).is_err() {
+                    full_path.clear();
+                    break;
+                }
+            }
             if !out.is_empty() {
-                return Some(out);
+                return Some((out, full_path));
             }
         }
     }
@@ -998,16 +1026,16 @@ fn resolve_pid_name_direct(pid: u32) -> Option<ArrayString<48>> {
 }
 
 #[cfg(not(windows))]
-fn resolve_pid_name_direct(pid: u32) -> Option<ArrayString<48>> {
+fn resolve_pid_name_direct(pid: u32) -> Option<(ArrayString<48>, ArrayString<MAX_EXE_PATH_LEN>)> {
     if pid == 0 {
         let mut out = ArrayString::<48>::new();
         let _ = out.try_push_str("System Idle");
-        return Some(out);
+        return Some((out, ArrayString::new()));
     }
     if pid == 4 {
         let mut out = ArrayString::<48>::new();
         let _ = out.try_push_str("System");
-        return Some(out);
+        return Some((out, ArrayString::new()));
     }
     None
 }
@@ -1201,20 +1229,28 @@ impl PersistentAppHistory {
                 continue;
             }
             if let Ok(rec) = serde_json::from_str::<AppHistoryRecord>(trimmed) {
-                if !is_sane_app_record(&rec) {
+                if !is_sane_app_record(&rec, now_unix) {
                     dropped_corrupt = true;
                     continue;
                 }
                 raw_lines += 1;
-                hist.merge_record(&rec);
+                hist.merge_record_at(&rec, now_unix);
             } else {
                 dropped_corrupt = true;
             }
         }
-        let max_merged = MAX_SANE_APP_RECORD_BYTES.saturating_mul(2);
+        let rollup_cutoff_hour = now_unix.saturating_sub(48 * 3600) / 3600;
+        let max_hourly_merged = MAX_SANE_HOURLY_APP_BYTES.saturating_mul(2);
+        let max_daily_merged = MAX_SANE_DAILY_APP_BYTES.saturating_mul(2);
         let before = hist.records.len();
-        hist.records
-            .retain(|_, (rx, tx)| *rx <= max_merged && *tx <= max_merged);
+        hist.records.retain(|(hour, _), (rx, tx)| {
+            let limit = if *hour >= rollup_cutoff_hour {
+                max_hourly_merged
+            } else {
+                max_daily_merged
+            };
+            *rx <= limit && *tx <= limit
+        });
         if hist.records.len() != before {
             dropped_corrupt = true;
         }
@@ -1231,8 +1267,8 @@ impl PersistentAppHistory {
         self.rewrite_compacted(path)
     }
 
-    fn merge_record(&mut self, rec: &AppHistoryRecord) {
-        if !is_sane_app_record(rec) {
+    fn merge_record_at(&mut self, rec: &AppHistoryRecord, now_unix: u64) {
+        if !is_sane_app_record(rec, now_unix) {
             return;
         }
         let entry = self
@@ -1264,7 +1300,7 @@ impl PersistentAppHistory {
                 rx_bytes: *rx,
                 tx_bytes: *tx,
             };
-            self.merge_record(&rec);
+            self.merge_record_at(&rec, unix_secs);
             appended.push(rec);
         }
         if appended.is_empty() {
@@ -1289,8 +1325,9 @@ impl PersistentAppHistory {
         }
     }
 
-    /// Merges hourly per-app records older than 48h into one record per local day per app
-    /// and prunes records older than 45 days. Returns `true` if records changed.
+    /// Merges hourly per-app records older than 48h into one record per local day per app,
+    /// prunes records older than 45 days, and caps each bucket to `MAX_APPS_PER_BUCKET` names.
+    /// Returns `true` if records changed.
     pub fn rollup_and_prune_with_offset(&mut self, now_unix: u64, offset_secs: i64) -> bool {
         let prune_cutoff_hour = now_unix.saturating_sub(45 * 86_400) / 3600;
         let rollup_cutoff_hour = now_unix.saturating_sub(48 * 3600) / 3600;
@@ -1326,7 +1363,82 @@ impl PersistentAppHistory {
         if changed {
             self.records = merged;
         }
+        if self.enforce_per_bucket_cap() {
+            changed = true;
+        }
         changed
+    }
+
+    /// Keeps at most `MAX_APPS_PER_BUCKET` distinct app entries per `epoch_hour` bucket,
+    /// folding any remaining long tail into one `"Other"` entry per bucket.
+    pub fn enforce_per_bucket_cap(&mut self) -> bool {
+        let mut over_cap_hours: Vec<u64> = Vec::new();
+        let mut cur_hour: Option<u64> = None;
+        let mut cur_count: usize = 0;
+
+        for &(hour, _) in self.records.keys() {
+            if cur_hour == Some(hour) {
+                cur_count += 1;
+            } else {
+                if let Some(h) = cur_hour {
+                    if cur_count > MAX_APPS_PER_BUCKET {
+                        over_cap_hours.push(h);
+                    }
+                }
+                cur_hour = Some(hour);
+                cur_count = 1;
+            }
+        }
+        if let Some(h) = cur_hour {
+            if cur_count > MAX_APPS_PER_BUCKET {
+                over_cap_hours.push(h);
+            }
+        }
+
+        if over_cap_hours.is_empty() {
+            return false;
+        }
+
+        for hour in over_cap_hours {
+            let bucket_keys: Vec<(u64, String)> = self
+                .records
+                .range((hour, String::new())..=(hour, "\u{10ffff}".to_string()))
+                .map(|(k, _)| k.clone())
+                .collect();
+
+            let mut other_rx = 0_u64;
+            let mut other_tx = 0_u64;
+            let mut named: Vec<(String, u64, u64)> = Vec::with_capacity(bucket_keys.len());
+            for key in bucket_keys {
+                if let Some((rx, tx)) = self.records.remove(&key) {
+                    if key.1 == OTHER_APP_NAME {
+                        other_rx = other_rx.saturating_add(rx);
+                        other_tx = other_tx.saturating_add(tx);
+                    } else {
+                        named.push((key.1, rx, tx));
+                    }
+                }
+            }
+
+            named.sort_by(|a, b| {
+                b.1.saturating_add(b.2)
+                    .cmp(&a.1.saturating_add(a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+
+            let keep_named = MAX_APPS_PER_BUCKET.saturating_sub(1);
+            for (idx, (app, rx, tx)) in named.into_iter().enumerate() {
+                if idx < keep_named {
+                    self.records.insert((hour, app), (rx, tx));
+                } else {
+                    other_rx = other_rx.saturating_add(rx);
+                    other_tx = other_tx.saturating_add(tx);
+                }
+            }
+            self.records
+                .insert((hour, OTHER_APP_NAME.to_string()), (other_rx, other_tx));
+        }
+        true
     }
 
     pub fn rewrite_compacted(&mut self, path: &Path) -> std::io::Result<()> {
@@ -1378,8 +1490,14 @@ impl PersistentAppHistory {
 }
 
 #[inline]
-fn is_sane_app_record(rec: &AppHistoryRecord) -> bool {
-    if rec.rx_bytes > MAX_SANE_APP_RECORD_BYTES || rec.tx_bytes > MAX_SANE_APP_RECORD_BYTES {
+fn is_sane_app_record(rec: &AppHistoryRecord, now_unix: u64) -> bool {
+    let rollup_cutoff_hour = now_unix.saturating_sub(48 * 3600) / 3600;
+    let limit = if rec.epoch_hour >= rollup_cutoff_hour {
+        MAX_SANE_HOURLY_APP_BYTES
+    } else {
+        MAX_SANE_DAILY_APP_BYTES
+    };
+    if rec.rx_bytes > limit || rec.tx_bytes > limit {
         return false;
     }
     if rec.app.starts_with("pid-") && rec.rx_bytes.saturating_add(rec.tx_bytes) > (10_u64 << 30) {
@@ -1442,6 +1560,9 @@ pub fn aggregate_app_history_with_offset(
         entry.active_connections = live.active_connections;
         entry.rx_bps = live.rx_bps;
         entry.tx_bps = live.tx_bps;
+        if entry.exe_path.is_none() {
+            entry.exe_path = live.exe_path.clone();
+        }
         if entry.total_rx_bytes < live.total_rx_bytes {
             entry.total_rx_bytes = live.total_rx_bytes;
         }
@@ -1652,5 +1773,138 @@ mod tests {
         assert_eq!(thirty_days[0].total_rx_bytes, 28_700);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_history_enforces_200gib_hourly_and_4tib_daily_limits() {
+        let now_unix = 2_000_000_000_u64;
+        let cur_h = now_unix / 3600;
+        let recent_h = cur_h - 2;
+        let rolled_h = cur_h - 96;
+
+        let gib = 1024_u64 * 1024 * 1024;
+        let tib = 1024_u64 * gib;
+
+        assert!(is_sane_app_record(
+            &AppHistoryRecord {
+                epoch_hour: recent_h,
+                app: "ok_hour.exe".to_string(),
+                rx_bytes: 150 * gib,
+                tx_bytes: 10 * gib,
+            },
+            now_unix
+        ));
+        assert!(!is_sane_app_record(
+            &AppHistoryRecord {
+                epoch_hour: recent_h,
+                app: "bad_hour.exe".to_string(),
+                rx_bytes: 250 * gib,
+                tx_bytes: 0,
+            },
+            now_unix
+        ));
+        assert!(is_sane_app_record(
+            &AppHistoryRecord {
+                epoch_hour: rolled_h,
+                app: "ok_day.exe".to_string(),
+                rx_bytes: tib,
+                tx_bytes: 200 * gib,
+            },
+            now_unix
+        ));
+        assert!(!is_sane_app_record(
+            &AppHistoryRecord {
+                epoch_hour: rolled_h,
+                app: "bad_day.exe".to_string(),
+                rx_bytes: 5 * tib,
+                tx_bytes: 0,
+            },
+            now_unix
+        ));
+    }
+
+    #[test]
+    fn app_history_caps_distinct_apps_per_bucket_and_folds_tail_into_other() {
+        let dir = std::env::temp_dir().join(format!("netflash_cap_test_{}", std::process::id()));
+        let path = dir.join("app_history.jsonl");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+
+        let now_unix = 2_000_000_000_u64;
+        let cur_h = now_unix / 3600;
+        let old_h = cur_h - 72;
+
+        // Write 90 distinct apps into both a recent hour and an old hour (rolled up on load).
+        let mut raw = String::new();
+        for i in 1..=90_u64 {
+            let rx = i * 100;
+            raw.push_str(&format!(
+                "{{\"epoch_hour\":{cur_h},\"app\":\"h_{i:03}.exe\",\"rx_bytes\":{rx},\"tx_bytes\":1}}\n"
+            ));
+            raw.push_str(&format!(
+                "{{\"epoch_hour\":{old_h},\"app\":\"d_{i:03}.exe\",\"rx_bytes\":{rx},\"tx_bytes\":2}}\n"
+            ));
+        }
+        fs::write(&path, raw).expect("write uncapped jsonl");
+
+        let mut loaded = PersistentAppHistory::load_from_path_at(&path, now_unix, 0);
+        let rolled_h = canonical_day_epoch_hour(old_h, 0);
+
+        let cur_entries: Vec<_> = loaded
+            .records
+            .iter()
+            .filter(|((h, _), _)| *h == cur_h)
+            .collect();
+        let rolled_entries: Vec<_> = loaded
+            .records
+            .iter()
+            .filter(|((h, _), _)| *h == rolled_h)
+            .collect();
+        assert_eq!(cur_entries.len(), MAX_APPS_PER_BUCKET);
+        assert_eq!(rolled_entries.len(), MAX_APPS_PER_BUCKET);
+
+        // Tail apps 1..=27 (27 apps) fold into "Other"; total rx for 1..=27 is 100 * (27*28/2) = 37800.
+        let (_, &(other_cur_rx, other_cur_tx)) = cur_entries
+            .iter()
+            .find(|((_, app), _)| app == OTHER_APP_NAME)
+            .expect("cur bucket should contain Other");
+        assert_eq!(other_cur_rx, 37_800);
+        assert_eq!(other_cur_tx, 27);
+
+        let (_, &(other_old_rx, other_old_tx)) = rolled_entries
+            .iter()
+            .find(|((_, app), _)| app == OTHER_APP_NAME)
+            .expect("rolled bucket should contain Other");
+        assert_eq!(other_old_rx, 37_800);
+        assert_eq!(other_old_tx, 54);
+
+        // Verify flush also enforces the 64-app cap when flushing many new ephemeral names.
+        let extra_deltas: Vec<(String, u64, u64)> = (91..=140_u64)
+            .map(|i| (format!("temp_{i}.exe"), 50, 1))
+            .collect();
+        loaded.record_deltas_and_append(&path, now_unix, &extra_deltas);
+
+        let cur_count_after = loaded
+            .records
+            .keys()
+            .filter(|(h, _)| *h == cur_h)
+            .count();
+        assert_eq!(cur_count_after, MAX_APPS_PER_BUCKET);
+
+        let reloaded_lines = fs::read_to_string(&path)
+            .expect("read compacted file")
+            .lines()
+            .count();
+        assert_eq!(reloaded_lines, MAX_APPS_PER_BUCKET * 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_usage_entry_deserializes_legacy_json_without_exe_path() {
+        let legacy_json = r#"{"name":"chrome.exe","active_connections":3,"rx_bps":100,"tx_bps":50,"total_rx_bytes":1000,"total_tx_bytes":500}"#;
+        let parsed: AppUsageEntry = serde_json::from_str(legacy_json).expect("decode legacy");
+        assert_eq!(parsed.name, "chrome.exe");
+        assert_eq!(parsed.exe_path, None);
     }
 }
