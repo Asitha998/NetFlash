@@ -1,6 +1,5 @@
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -128,16 +127,17 @@ mod win_pipe {
     use super::*;
     use core::ffi::c_void;
     use core::fmt::Write as _;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
         INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::{
-        ACL, ACL_REVISION, ACCESS_ALLOWED_ACE, AddAccessAllowedAce, CreateWellKnownSid,
-        GetLengthSid, GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
+        ACL, ACCESS_ALLOWED_ACE, AddAccessAllowedAce, CreateWellKnownSid, GetLengthSid,
+        GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
         GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, IsValidSid,
-        OpenProcessToken, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_REVISION,
-        SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, TOKEN_QUERY,
+        TOKEN_USER, TokenUser, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ALL_ACCESS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FlushFileBuffers,
@@ -148,9 +148,12 @@ mod win_pipe {
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
         PeekNamedPipe, WaitNamedPipeW,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+    // Win32 ABI revision constants from <winnt.h> (avoid requiring Win32_System_SystemServices).
+    const WIN32_ACL_REVISION: u32 = 2;
+    const WIN32_SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 
     struct HandleGuard(HANDLE);
 
@@ -214,17 +217,25 @@ mod win_pipe {
             return "unknown".to_string();
         }
 
+        let auth_ptr = unsafe { GetSidIdentifierAuthority(sid) };
+        let sub_count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+        if auth_ptr.is_null() || sub_count_ptr.is_null() {
+            return "unknown".to_string();
+        }
         let revision = unsafe { *sid.cast::<u8>() };
-        let auth_bytes = unsafe { &*GetSidIdentifierAuthority(sid) }.Value;
+        let auth_bytes = unsafe { &*auth_ptr }.Value;
         let mut authority: u64 = 0;
         for byte in auth_bytes {
             authority = (authority << 8) | u64::from(byte);
         }
-        let sub_count = unsafe { *GetSidSubAuthorityCount(sid) };
+        let sub_count = unsafe { *sub_count_ptr };
         let mut out = format!("S-{revision}-{authority}");
         for idx in 0..u32::from(sub_count) {
-            let sub = unsafe { *GetSidSubAuthority(sid, idx) };
-            let _ = write!(&mut out, "-{sub}");
+            let sub_ptr = unsafe { GetSidSubAuthority(sid, idx) };
+            if sub_ptr.is_null() {
+                return "unknown".to_string();
+            }
+            let _ = write!(&mut out, "-{}", unsafe { *sub_ptr });
         }
         out
     }
@@ -273,21 +284,27 @@ mod win_pipe {
             let mut acl_buf = vec![0_u64; acl_u64s];
             let acl_ptr: *mut ACL = acl_buf.as_mut_ptr().cast();
 
-            if unsafe { InitializeAcl(acl_ptr, acl_byte_cap, ACL_REVISION) } == 0 {
+            if unsafe { InitializeAcl(acl_ptr, acl_byte_cap, WIN32_ACL_REVISION) } == 0 {
                 return None;
             }
-            if unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, user_sid) } == 0
+            if unsafe {
+                AddAccessAllowedAce(acl_ptr, WIN32_ACL_REVISION, FILE_ALL_ACCESS, user_sid)
+            } == 0
             {
                 return None;
             }
-            if unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sys_sid) } == 0
+            if unsafe {
+                AddAccessAllowedAce(acl_ptr, WIN32_ACL_REVISION, FILE_ALL_ACCESS, sys_sid)
+            } == 0
             {
                 return None;
             }
 
             let mut sd: Box<SECURITY_DESCRIPTOR> = unsafe { Box::new(core::mem::zeroed()) };
             let sd_ptr: *mut c_void = (&mut *sd as *mut SECURITY_DESCRIPTOR).cast();
-            if unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0
+            if unsafe {
+                InitializeSecurityDescriptor(sd_ptr, WIN32_SECURITY_DESCRIPTOR_REVISION)
+            } == 0
             {
                 return None;
             }
@@ -308,8 +325,8 @@ mod win_pipe {
             })
         }
 
-        fn as_ptr_mut(&mut self) -> *mut c_void {
-            (&mut self.sa as *mut SECURITY_ATTRIBUTES).cast()
+        fn security_attributes(&self) -> *const SECURITY_ATTRIBUTES {
+            &self.sa
         }
     }
 
@@ -492,7 +509,7 @@ mod win_pipe {
         F: Fn(IpcRequest) -> IpcResponse + Send + 'static,
     {
         let pipe_w = to_wide_null(pipe_name());
-        let Some(mut pipe_security) = PipeSecurity::new() else {
+        let Some(pipe_security) = PipeSecurity::new() else {
             return;
         };
 
@@ -506,7 +523,7 @@ mod win_pipe {
                     65_536,
                     65_536,
                     0,
-                    pipe_security.as_ptr_mut(),
+                    pipe_security.security_attributes(),
                 )
             };
 
