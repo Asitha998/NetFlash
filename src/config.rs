@@ -349,12 +349,161 @@ pub fn installed_exe_path() -> PathBuf {
     config_dir().join("netflash.exe")
 }
 
+/// Returns `%LOCALAPPDATA%\NetFlash\portable_origin.txt`.
+pub fn portable_origin_file_path() -> PathBuf {
+    installed_exe_path().with_file_name("portable_origin.txt")
+}
+
+/// Returns `%LOCALAPPDATA%\NetFlash\installed_version.txt`.
+pub fn installed_version_file_path() -> PathBuf {
+    installed_exe_path().with_file_name("installed_version.txt")
+}
+
+/// Returns `%LOCALAPPDATA%\NetFlash\last_update_note.txt`.
+pub fn last_update_note_file_path() -> PathBuf {
+    installed_exe_path().with_file_name("last_update_note.txt")
+}
+
+fn write_text_atomic(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension("txt.tmp");
+    {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+/// Records the portable source executable path when it differs from the AppData executable.
+pub fn record_portable_origin_at(
+    origin_file: &Path,
+    source_exe: &Path,
+    installed_exe: &Path,
+) -> io::Result<bool> {
+    if is_same_exe_path(source_exe, installed_exe) {
+        return Ok(false);
+    }
+    let clean = strip_verbatim_path(source_exe);
+    write_text_atomic(origin_file, clean.trim())?;
+    Ok(true)
+}
+
+/// Reads a previously recorded portable executable path if non-empty.
+pub fn load_portable_origin_at(origin_file: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(origin_file).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+pub fn load_portable_origin() -> Option<PathBuf> {
+    load_portable_origin_at(&portable_origin_file_path())
+}
+
+pub fn clear_portable_origin_at(origin_file: &Path) {
+    let _ = fs::remove_file(origin_file);
+}
+
+pub fn write_installed_version_at(version_file: &Path, version: &str) -> io::Result<()> {
+    let clean = version.trim().trim_start_matches(['v', 'V']);
+    write_text_atomic(version_file, clean)
+}
+
+pub fn load_installed_version_at(version_file: &Path) -> Option<String> {
+    let text = fs::read_to_string(version_file).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let no_v = raw.trim().trim_start_matches(['v', 'V']);
+    let base = no_v
+        .split_once(['-', '+'])
+        .map(|(head, _)| head)
+        .unwrap_or(no_v);
+    let mut parts = base.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Returns `false` when `installed_exe` exists and `version_file` records a strictly newer
+/// version than `launching_version`, preventing stale stray copies from downgrading AppData.
+pub fn should_handoff_overwrite_installed(
+    launching_version: &str,
+    version_file: &Path,
+    installed_exe: &Path,
+) -> bool {
+    if !installed_exe.exists() {
+        return true;
+    }
+    let Some(installed_ver) = load_installed_version_at(version_file) else {
+        return true;
+    };
+    match (
+        parse_semver_triple(launching_version),
+        parse_semver_triple(&installed_ver),
+    ) {
+        (Some(cand), Some(inst)) => cand >= inst,
+        _ => true,
+    }
+}
+
+/// Copies `src` to `dst` in AppData and updates version + portable origin tracking files.
+pub fn install_to_appdata_with_metadata(
+    src: &Path,
+    dst: &Path,
+    version: &str,
+    origin_file: &Path,
+    version_file: &Path,
+) -> io::Result<()> {
+    install_to_appdata_from(src, dst)?;
+    let _ = write_installed_version_at(version_file, version);
+    let _ = record_portable_origin_at(origin_file, src, dst);
+    Ok(())
+}
+
+pub fn write_last_update_note(note: &str) {
+    let _ = write_text_atomic(&last_update_note_file_path(), note.trim());
+}
+
+pub fn take_last_update_note() -> Option<String> {
+    let path = last_update_note_file_path();
+    let text = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Removes leftover `.exe.old` and `.exe.new` swap files created during in-place updates
-/// in both `%LOCALAPPDATA%\NetFlash\` and the running executable's directory.
+/// across `%LOCALAPPDATA%\NetFlash\`, the running executable's directory, and any recorded portable copy.
 pub fn cleanup_old_exe() {
-    for base in [Some(installed_exe_path()), std::env::current_exe().ok()]
-        .into_iter()
-        .flatten()
+    for base in [
+        Some(installed_exe_path()),
+        std::env::current_exe().ok(),
+        load_portable_origin(),
+    ]
+    .into_iter()
+    .flatten()
     {
         for ext in ["exe.old", "exe.new"] {
             let candidate = base.with_extension(ext);
@@ -508,7 +657,13 @@ pub fn sync_windows_startup(enabled: bool) -> io::Result<()> {
     let result = if enabled {
         let current_exe = std::env::current_exe()?;
         let target_exe = installed_exe_path();
-        install_to_appdata_from(&current_exe, &target_exe)?;
+        install_to_appdata_with_metadata(
+            &current_exe,
+            &target_exe,
+            env!("CARGO_PKG_VERSION"),
+            &portable_origin_file_path(),
+            &installed_version_file_path(),
+        )?;
         let command = format_startup_command(&target_exe);
         let mut wide: Vec<u16> = command.encode_utf16().collect();
         wide.push(0);
@@ -781,6 +936,53 @@ mod tests {
             Path::new(r"\\?\C:/Users/Alice/AppData/Local/NetFlash/netflash.exe"),
             Path::new(r"C:\Users\Alice\AppData\Local\NetFlash\netflash.exe"),
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_origin_records_only_when_different_from_appdata() {
+        let dir = std::env::temp_dir().join(format!("netflash_origin_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let origin_file = dir.join("portable_origin.txt");
+        let appdata_exe = dir.join("Local").join("netflash.exe");
+        let docs_exe = dir.join("Documents").join("netflash.exe");
+
+        // Same path as AppData must not create or overwrite portable_origin.txt.
+        assert!(!record_portable_origin_at(&origin_file, &appdata_exe, &appdata_exe).unwrap());
+        assert_eq!(load_portable_origin_at(&origin_file), None);
+
+        // External portable path must be recorded cleanly without verbatim prefix.
+        assert!(record_portable_origin_at(&origin_file, &docs_exe, &appdata_exe).unwrap());
+        assert_eq!(load_portable_origin_at(&origin_file), Some(docs_exe.clone()));
+
+        // Re-running from AppData itself preserves the previously recorded portable origin.
+        assert!(!record_portable_origin_at(&origin_file, &appdata_exe, &appdata_exe).unwrap());
+        assert_eq!(load_portable_origin_at(&origin_file), Some(docs_exe));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_refuses_older_version_overwrite_but_allows_newer_or_missing() {
+        let dir = std::env::temp_dir().join(format!("netflash_handoff_ver_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let ver_file = dir.join("installed_version.txt");
+        let installed_exe = dir.join("netflash.exe");
+        fs::write(&installed_exe, b"existing-binary").expect("write installed exe");
+
+        // Missing version file allows handoff.
+        assert!(should_handoff_overwrite_installed("0.1.1", &ver_file, &installed_exe));
+
+        // Recorded 0.2.0 blocks older 0.1.1 stray copy, allows equal 0.2.0 or newer 0.2.1.
+        write_installed_version_at(&ver_file, "0.2.0").expect("write version");
+        assert!(!should_handoff_overwrite_installed("0.1.1", &ver_file, &installed_exe));
+        assert!(should_handoff_overwrite_installed("0.2.0", &ver_file, &installed_exe));
+        assert!(should_handoff_overwrite_installed("0.2.1", &ver_file, &installed_exe));
 
         let _ = fs::remove_dir_all(&dir);
     }

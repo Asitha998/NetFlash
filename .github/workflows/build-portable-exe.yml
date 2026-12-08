@@ -68,7 +68,7 @@ jobs:
           $hash = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText($shaPath, "$hash  netflash.exe`n", (New-Object System.Text.UTF8Encoding($false)))
 
-          gh release create $tag "$exePath" "$shaPath" --title "NetFlash $tag" --generate-notes --prerelease
+          gh release create $tag "$exePath" "$shaPath" --title "NetFlash $tag" --generate-notes
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to publish GitHub Release $tag"
           }

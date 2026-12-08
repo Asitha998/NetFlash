@@ -123,17 +123,26 @@ pub fn run_daemon() {
 
     let initial_config = AppConfig::load();
     let installed_exe = config::installed_exe_path();
+    let origin_file = config::portable_origin_file_path();
+    let version_file = config::installed_version_file_path();
     let no_handoff = std::env::args().any(|arg| arg == "--no-handoff");
     let current_exe = std::env::current_exe().ok();
     let outside_installed = current_exe
         .as_ref()
         .is_some_and(|p| !config::is_same_exe_path(p, &installed_exe));
     let needs_handoff = initial_config.launch_at_startup && !no_handoff && outside_installed;
+    let allow_handoff_overwrite = !needs_handoff
+        || config::should_handoff_overwrite_installed(
+            env!("CARGO_PKG_VERSION"),
+            &version_file,
+            &installed_exe,
+        );
 
     let mut mutex_guard = match acquire_singleton_mutex() {
         SingletonState::Primary(guard) => guard,
         SingletonState::AlreadyRunning => {
             let is_newer_binary = needs_handoff
+                && allow_handoff_overwrite
                 && current_exe
                     .as_ref()
                     .is_some_and(|cur| !config::files_identical(cur, &installed_exe));
@@ -154,7 +163,13 @@ pub fn run_daemon() {
                     Some(guard) => guard,
                     None => {
                         if let Some(ref cur) = current_exe {
-                            let _ = config::install_to_appdata_from(cur, &installed_exe);
+                            let _ = config::install_to_appdata_with_metadata(
+                                cur,
+                                &installed_exe,
+                                env!("CARGO_PKG_VERSION"),
+                                &origin_file,
+                                &version_file,
+                            );
                         }
                         let _ = ipc::send_request(&IpcRequest::FocusDashboard);
                         return;
@@ -167,24 +182,36 @@ pub fn run_daemon() {
         }
     };
 
-    if needs_handoff
-        && current_exe
-            .as_ref()
-            .is_some_and(|cur| config::install_to_appdata_from(cur, &installed_exe).is_ok())
-        && installed_exe.exists()
-    {
-        drop(mutex_guard);
-        if std::process::Command::new(&installed_exe)
-            .arg("--no-handoff")
-            .spawn()
-            .is_ok()
-        {
-            return;
-        }
-        mutex_guard = match acquire_singleton_mutex() {
-            SingletonState::Primary(guard) => guard,
-            SingletonState::AlreadyRunning => return,
+    if needs_handoff {
+        let ready_to_launch = if allow_handoff_overwrite {
+            current_exe.as_ref().is_some_and(|cur| {
+                config::install_to_appdata_with_metadata(
+                    cur,
+                    &installed_exe,
+                    env!("CARGO_PKG_VERSION"),
+                    &origin_file,
+                    &version_file,
+                )
+                .is_ok()
+            }) && installed_exe.exists()
+        } else {
+            installed_exe.exists()
         };
+
+        if ready_to_launch {
+            drop(mutex_guard);
+            if std::process::Command::new(&installed_exe)
+                .arg("--no-handoff")
+                .spawn()
+                .is_ok()
+            {
+                return;
+            }
+            mutex_guard = match acquire_singleton_mutex() {
+                SingletonState::Primary(guard) => guard,
+                SingletonState::AlreadyRunning => return,
+            };
+        }
     }
     let _mutex_guard = mutex_guard;
     let history_file = config::history_path();

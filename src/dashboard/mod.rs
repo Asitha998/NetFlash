@@ -52,6 +52,8 @@ pub struct NetFlashDashboard {
     pub(super) update_status: updater::UpdateStatus,
     pub(super) releases: Vec<updater::ReleaseInfo>,
     pub(super) pending_downgrade: Option<updater::ReleaseInfo>,
+    pub(super) last_update_note: Option<String>,
+    pub(super) portable_origin: Option<PathBuf>,
     pub(super) show_uninstall_confirm: bool,
     pub(super) uninstall_delete_data: bool,
     pub(super) uninstall_in_progress: bool,
@@ -108,6 +110,9 @@ impl NetFlashDashboard {
             _ => Some(build_standalone_history(&fallback, HistoryRange::LastHour)),
         };
 
+        let last_update_note = config::take_last_update_note();
+        let portable_origin = config::load_portable_origin().filter(|p| p.exists());
+
         let fallback_collector = Arc::new(Mutex::new(fallback));
         let mut view = Self {
             active_tab: initial_tab,
@@ -122,6 +127,8 @@ impl NetFlashDashboard {
             update_status: updater::UpdateStatus::Idle,
             releases: Vec::new(),
             pending_downgrade: None,
+            last_update_note,
+            portable_origin,
             show_uninstall_confirm: open_uninstall,
             uninstall_delete_data: false,
             uninstall_in_progress: false,
@@ -143,10 +150,13 @@ impl NetFlashDashboard {
             return;
         }
 
-        if manual && self.config.suppressed_update_version.is_some() {
-            let mut next = self.config.clone();
-            next.suppressed_update_version = None;
-            self.apply_config_change(next, cx);
+        if manual {
+            self.last_update_note = None;
+            if self.config.suppressed_update_version.is_some() {
+                let mut next = self.config.clone();
+                next.suppressed_update_version = None;
+                self.apply_config_change(next, cx);
+            }
         }
 
         let include_prereleases = self.config.show_prerelease_updates;
@@ -216,7 +226,7 @@ impl NetFlashDashboard {
 
             let _ = this.update(cx, |view, cx| {
                 match outcome {
-                    Ok(exe_path) => {
+                    Ok((exe_path, _summary)) => {
                         let _ = std::process::Command::new(exe_path).spawn();
                         cx.quit();
                     }
@@ -247,16 +257,35 @@ impl NetFlashDashboard {
                 .spawn(async move { updater::perform_uninstall(delete_data) })
                 .await;
 
-            let _ = this.update(cx, |view, cx| {
-                match outcome {
-                    Ok(()) => cx.quit(),
+            let warning = this
+                .update(cx, |view, cx| match outcome {
+                    Ok(None) => {
+                        cx.quit();
+                        None
+                    }
+                    Ok(Some(warn)) => {
+                        view.uninstall_in_progress = false;
+                        view.show_uninstall_confirm = false;
+                        view.status_message = Some((warn.clone().into(), false));
+                        cx.notify();
+                        Some(warn)
+                    }
                     Err(err) => {
                         view.uninstall_in_progress = false;
                         view.status_message = Some((err.into(), false));
                         cx.notify();
+                        None
                     }
-                }
-            });
+                })
+                .ok()
+                .flatten();
+
+            if warning.is_some() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(2500))
+                    .await;
+                let _ = cx.update(|app| app.quit());
+            }
         })
         .detach();
     }

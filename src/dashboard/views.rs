@@ -7,7 +7,7 @@ use gpui::{
 
 use crate::app_tracker::{AppTrackingMode, AppUsageEntry};
 use crate::config::{
-    AppConfig, DashboardTheme, RateUnit, SpeedRowOrder, TaskbarFont, TaskbarFontWeight,
+    self, AppConfig, DashboardTheme, RateUnit, SpeedRowOrder, TaskbarFont, TaskbarFontWeight,
     WidgetColorStyle, WidgetLayout,
 };
 use crate::dashboard::{DashboardTab, NetFlashDashboard, charts, theme, updater};
@@ -1092,12 +1092,15 @@ impl NetFlashDashboard {
             .flex_col()
             .gap(if compact { px(16.0) } else { px(20.0) })
             .child(panel(
-                "Dashboard Theme",
-                Some(SharedString::from(cfg.dashboard_theme.label())),
+                "NetFlash App UI Theme",
+                Some(SharedString::from(format!(
+                    "Dark, OLED Black & Light \u{2022} {}",
+                    cfg.dashboard_theme.label()
+                ))),
                 option_row(
                     compact,
-                    "Appearance Preset",
-                    "Switch the dashboard between dark, OLED black, and light themes",
+                    "Dashboard Window & Cards Theme",
+                    "Switch the entire NetFlash dashboard window between Obsidian Dark, OLED Black, Midnight Slate, and Light modes",
                     div()
                         .flex()
                         .flex_col()
@@ -1980,6 +1983,27 @@ impl NetFlashDashboard {
                 .into_any_element()
         };
 
+        let update_note_el = self.last_update_note.as_ref().map(|note| {
+            let partial_warn = note.contains("Could not update");
+            let accent = if partial_warn {
+                theme::ACCENT_AMBER
+            } else {
+                theme::ACCENT_EMERALD
+            };
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .p_3()
+                .rounded_lg()
+                .bg(theme::color_alpha(accent, 22))
+                .border_1()
+                .border_color(theme::color_alpha(accent, 95))
+                .text_xs()
+                .text_color(theme::color(theme::TEXT_PRIMARY))
+                .child(note.clone())
+                .into_any_element()
+        });
+
         panel(
             "Updates & Versions",
             Some(SharedString::from(format!("Current: v{}", updater::CURRENT_VERSION))),
@@ -1988,6 +2012,7 @@ impl NetFlashDashboard {
                 .flex()
                 .flex_col()
                 .gap_3()
+                .children(update_note_el)
                 .child(option_row(
                     compact,
                     "GitHub Releases (Asitha998/NetFlash)",
@@ -2084,6 +2109,23 @@ impl NetFlashDashboard {
                 "Confirm Remove"
             });
 
+            let installed_exe = config::installed_exe_path();
+            let portable_line = self.portable_origin.as_ref().and_then(|p| {
+                (!config::is_same_exe_path(p, &installed_exe)).then(|| {
+                    let clean_p = config::strip_verbatim_path(p);
+                    let folder = p
+                        .parent()
+                        .and_then(|d| d.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "portable folder".to_string());
+                    div()
+                        .text_xs()
+                        .text_color(theme::color(theme::TEXT_SECONDARY))
+                        .child(format!("Portable copy ({folder}): {clean_p}"))
+                        .into_any_element()
+                })
+            });
+
             inner = inner.child(
                 div()
                     .w_full()
@@ -2109,6 +2151,7 @@ impl NetFlashDashboard {
                             .text_color(theme::color(theme::TEXT_SECONDARY))
                             .child("Removes Windows Run startup entry, stops the running daemon, and deletes %LOCALAPPDATA%\\NetFlash\\netflash.exe plus the current netflash.exe."),
                     )
+                    .children(portable_line)
                     .child(
                         div()
                             .id("uninstall-delete-data-toggle")
