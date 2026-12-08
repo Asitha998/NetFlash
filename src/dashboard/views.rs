@@ -1044,7 +1044,11 @@ impl NetFlashDashboard {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let compact = viewport_w > 0.0 && viewport_w < 1040.0;
-        let show_index = viewport_w >= 1140.0;
+        let show_index = viewport_w >= 1180.0;
+        let effective_w = viewport_w
+            - (if compact { 64.0 } else { 228.0 })
+            - (if show_index { 160.0 } else { 0.0 });
+        let stack_rows = compact || (viewport_w > 0.0 && effective_w < 780.0);
         let cfg = &self.config;
 
         // 1. Appearance group (dashboard theme with swatches + taskbar & hover summary theme)
@@ -1053,115 +1057,123 @@ impl NetFlashDashboard {
             "Dashboard color palette and taskbar pill theme",
             vec![
                 grouped_row(
-                    compact,
+                    stack_rows,
                     false,
                     "NetFlash App UI Theme",
                     "Choose dark, OLED black, or light surfaces",
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .gap(px(theme::SPACE_2))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(theme::SPACE_1))
-                                .child(theme_swatch_option(
-                                    "dash-theme-obsidian",
-                                    DashboardTheme::ObsidianDark,
-                                    cfg.dashboard_theme == DashboardTheme::ObsidianDark,
-                                    cx,
-                                ))
-                                .child(theme_swatch_option(
-                                    "dash-theme-oled",
-                                    DashboardTheme::OledBlack,
-                                    cfg.dashboard_theme == DashboardTheme::OledBlack,
-                                    cx,
-                                ))
-                                .child(theme_swatch_option(
-                                    "dash-theme-midnight",
-                                    DashboardTheme::MidnightSlate,
-                                    cfg.dashboard_theme == DashboardTheme::MidnightSlate,
-                                    cx,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(theme::SPACE_1))
-                                .child(theme_swatch_option(
-                                    "dash-theme-daylight",
-                                    DashboardTheme::DaylightLight,
-                                    cfg.dashboard_theme == DashboardTheme::DaylightLight,
-                                    cx,
-                                ))
-                                .child(theme_swatch_option(
-                                    "dash-theme-paper",
-                                    DashboardTheme::PaperWarm,
-                                    cfg.dashboard_theme == DashboardTheme::PaperWarm,
-                                    cx,
-                                )),
-                        ),
+                    {
+                        let box_col = div().flex().flex_col().gap(px(theme::SPACE_2));
+                        let box_col = if stack_rows {
+                            box_col.items_start()
+                        } else {
+                            box_col.items_end()
+                        };
+                        box_col
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(theme::SPACE_1))
+                                    .child(theme_swatch_option(
+                                        "dash-theme-obsidian",
+                                        DashboardTheme::ObsidianDark,
+                                        cfg.dashboard_theme == DashboardTheme::ObsidianDark,
+                                        cx,
+                                    ))
+                                    .child(theme_swatch_option(
+                                        "dash-theme-oled",
+                                        DashboardTheme::OledBlack,
+                                        cfg.dashboard_theme == DashboardTheme::OledBlack,
+                                        cx,
+                                    ))
+                                    .child(theme_swatch_option(
+                                        "dash-theme-midnight",
+                                        DashboardTheme::MidnightSlate,
+                                        cfg.dashboard_theme == DashboardTheme::MidnightSlate,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(theme::SPACE_1))
+                                    .child(theme_swatch_option(
+                                        "dash-theme-daylight",
+                                        DashboardTheme::DaylightLight,
+                                        cfg.dashboard_theme == DashboardTheme::DaylightLight,
+                                        cx,
+                                    ))
+                                    .child(theme_swatch_option(
+                                        "dash-theme-paper",
+                                        DashboardTheme::PaperWarm,
+                                        cfg.dashboard_theme == DashboardTheme::PaperWarm,
+                                        cx,
+                                    )),
+                            )
+                    },
                 )
                 .into_any_element(),
                 grouped_row(
-                    compact,
+                    stack_rows,
                     true,
                     "Taskbar & Hover Summary Theme",
                     "Color palette for the taskbar speed pill and hover flyout",
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .gap(px(theme::SPACE_1))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(theme::SPACE_1))
-                                .child(widget_style_btn(
-                                    "style-mono",
-                                    WidgetColorStyle::CleanMonochrome,
-                                    cfg.color_style,
-                                    cx,
-                                ))
-                                .child(widget_style_btn(
-                                    "style-accent",
-                                    WidgetColorStyle::SubtleAccent,
-                                    cfg.color_style,
-                                    cx,
-                                ))
-                                .child(widget_style_btn(
-                                    "style-oled",
-                                    WidgetColorStyle::OledBlack,
-                                    cfg.color_style,
-                                    cx,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(theme::SPACE_1))
-                                .child(widget_style_btn(
-                                    "style-ocean",
-                                    WidgetColorStyle::OceanBreeze,
-                                    cfg.color_style,
-                                    cx,
-                                ))
-                                .child(widget_style_btn(
-                                    "style-frosted",
-                                    WidgetColorStyle::FrostedLight,
-                                    cfg.color_style,
-                                    cx,
-                                )),
-                        ),
+                    {
+                        let box_col = div().flex().flex_col().gap(px(theme::SPACE_1));
+                        let box_col = if stack_rows {
+                            box_col.items_start()
+                        } else {
+                            box_col.items_end()
+                        };
+                        box_col
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(theme::SPACE_1))
+                                    .child(widget_style_btn(
+                                        "style-mono",
+                                        WidgetColorStyle::CleanMonochrome,
+                                        cfg.color_style,
+                                        cx,
+                                    ))
+                                    .child(widget_style_btn(
+                                        "style-accent",
+                                        WidgetColorStyle::SubtleAccent,
+                                        cfg.color_style,
+                                        cx,
+                                    ))
+                                    .child(widget_style_btn(
+                                        "style-oled",
+                                        WidgetColorStyle::OledBlack,
+                                        cfg.color_style,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(theme::SPACE_1))
+                                    .child(widget_style_btn(
+                                        "style-ocean",
+                                        WidgetColorStyle::OceanBreeze,
+                                        cfg.color_style,
+                                        cx,
+                                    ))
+                                    .child(widget_style_btn(
+                                        "style-frosted",
+                                        WidgetColorStyle::FrostedLight,
+                                        cfg.color_style,
+                                        cx,
+                                    )),
+                            )
+                    },
                 )
                 .into_any_element(),
             ],
@@ -1262,7 +1274,7 @@ impl NetFlashDashboard {
                 )
                 .into_any_element(),
                 grouped_row(
-                    compact,
+                    stack_rows,
                     true,
                     "Speed Row Order",
                     "Choose whether upload or download appears first",
@@ -1295,7 +1307,7 @@ impl NetFlashDashboard {
                 )
                 .into_any_element(),
                 grouped_row(
-                    compact,
+                    stack_rows,
                     true,
                     "Layout Mode",
                     "Arrange metrics on one line or two compact rows",
@@ -1328,7 +1340,7 @@ impl NetFlashDashboard {
                 )
                 .into_any_element(),
                 grouped_row(
-                    compact,
+                    stack_rows,
                     true,
                     "Font Family",
                     "Select Windows UI sans-serif or monospace digits",
@@ -1359,7 +1371,7 @@ impl NetFlashDashboard {
                 )
                 .into_any_element(),
                 grouped_row(
-                    compact,
+                    stack_rows,
                     true,
                     "Font Weight",
                     "Stroke weight used in the taskbar pill",
@@ -1388,7 +1400,7 @@ impl NetFlashDashboard {
                 )
                 .into_any_element(),
                 grouped_row(
-                    compact,
+                    stack_rows,
                     true,
                     "Font Size",
                     "Base text height scaled by monitor DPI",
@@ -1402,7 +1414,7 @@ impl NetFlashDashboard {
                 )
                 .into_any_element(),
                 grouped_row(
-                    compact,
+                    stack_rows,
                     true,
                     "Speed Unit",
                     "Display throughput in bytes/s or bits/s",
@@ -1435,7 +1447,7 @@ impl NetFlashDashboard {
                 )
                 .into_any_element(),
                 grouped_row(
-                    compact,
+                    stack_rows,
                     true,
                     "Background Opacity",
                     "Frosted pill translucency on the Windows taskbar",
@@ -1476,7 +1488,7 @@ impl NetFlashDashboard {
                 .is_some_and(|s| s.eq_ignore_ascii_case(&nic_name));
             all_nic_chips.push(adapter_select_chip(idx, nic_name, is_selected, cx));
         }
-        let per_row = if compact { 3 } else { 4 };
+        let per_row = if stack_rows { 2 } else { 4 };
         let mut nic_rows: Vec<AnyElement> = Vec::new();
         let mut current_row: Vec<AnyElement> = Vec::with_capacity(per_row);
         for chip in all_nic_chips {
@@ -1513,7 +1525,7 @@ impl NetFlashDashboard {
             "Adapter selection, polling cadence, and app attribution",
             vec![
                 grouped_row(
-                    compact,
+                    stack_rows,
                     false,
                     "Polling Interval",
                     "Controls taskbar updates and 1-hour ring resolution",
@@ -1602,7 +1614,7 @@ impl NetFlashDashboard {
                 )
                 .into_any_element(),
                 grouped_row(
-                    compact,
+                    stack_rows,
                     true,
                     "Daily Data Usage Budget",
                     "Show a daily threshold bar on Overview and the flyout",
@@ -1616,7 +1628,7 @@ impl NetFlashDashboard {
                 )
                 .into_any_element(),
                 grouped_row(
-                    compact,
+                    stack_rows,
                     true,
                     "Reset Application History",
                     "Clear saved per-app byte totals from app_history.jsonl",
@@ -1711,6 +1723,7 @@ impl NetFlashDashboard {
 
         let col = div()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(if compact { theme::SPACE_4 } else { 20.0 }))
@@ -1718,8 +1731,8 @@ impl NetFlashDashboard {
             .child(taskbar_group)
             .child(telemetry_group)
             .child(startup_group)
-            .child(self.render_updates_section(compact, cx))
-            .child(self.render_remove_section(compact, cx));
+            .child(self.render_updates_section(stack_rows, cx))
+            .child(self.render_remove_section(stack_rows, cx));
 
         let main_scroll = scroll_page(
             "settings-scroll",
@@ -1734,10 +1747,10 @@ impl NetFlashDashboard {
 
         let section_links: [(&'static str, &'static str, f32); 6] = [
             ("idx-appearance", "Appearance", 0.0),
-            ("idx-taskbar", "Taskbar widget", 220.0),
-            ("idx-telemetry", "Telemetry", 1020.0),
-            ("idx-startup", "Startup", 1420.0),
-            ("idx-updates", "Updates & Versions", 1560.0),
+            ("idx-taskbar", "Taskbar widget", 260.0),
+            ("idx-telemetry", "Telemetry", 1120.0),
+            ("idx-startup", "Startup", 1560.0),
+            ("idx-updates", "Updates & Versions", 1720.0),
             ("idx-remove", "Remove NetFlash", f32::MAX),
         ];
 
@@ -1773,15 +1786,17 @@ impl NetFlashDashboard {
         div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .w_full()
+            .overflow_hidden()
             .flex()
             .flex_row()
             .child(
                 div()
-                    .w(px(184.0))
+                    .w(px(160.0))
                     .h_full()
                     .flex_shrink_0()
-                    .p(px(theme::SPACE_4))
+                    .p(px(theme::SPACE_3))
                     .border_r_1()
                     .border_color(theme::hairline_border())
                     .flex()
@@ -1798,7 +1813,16 @@ impl NetFlashDashboard {
                     )
                     .children(index_items),
             )
-            .child(main_scroll)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(main_scroll),
+            )
             .into_any_element()
     }
 
@@ -2321,6 +2345,7 @@ fn scroll_page(
         .id(id)
         .flex_1()
         .min_h_0()
+        .min_w_0()
         .w_full()
         .overflow_y_scroll();
     if let Some(handle) = scroll_handle {
@@ -2329,6 +2354,7 @@ fn scroll_page(
     outer.child(
         div()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .p(px(if compact { theme::SPACE_4 } else { theme::SPACE_6 }))
