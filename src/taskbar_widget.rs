@@ -117,6 +117,102 @@ mod win_widget {
         font_weight: TaskbarFontWeight,
     }
 
+    struct SurfaceTheme {
+        fill_r: u32,
+        fill_g: u32,
+        fill_b: u32,
+        border_r: u32,
+        border_g: u32,
+        border_b: u32,
+        base_border_a: u32,
+        primary_rgb: (u8, u8, u8),
+        muted_rgb: (u8, u8, u8),
+        line_px: u32,
+        track_px: u32,
+        bar_fill_px: u32,
+    }
+
+    #[inline]
+    fn surface_theme_for(dark_theme: bool, style: WidgetColorStyle) -> SurfaceTheme {
+        match style {
+            WidgetColorStyle::CleanMonochrome | WidgetColorStyle::SubtleAccent => {
+                if dark_theme {
+                    SurfaceTheme {
+                        fill_r: 22,
+                        fill_g: 25,
+                        fill_b: 31,
+                        border_r: 68,
+                        border_g: 76,
+                        border_b: 92,
+                        base_border_a: 130,
+                        primary_rgb: (241, 245, 249),
+                        muted_rgb: (148, 163, 184),
+                        line_px: 0x60_1A_20_28,
+                        track_px: 0xFF_26_2C_38,
+                        bar_fill_px: 0xFF_94_A3_B8,
+                    }
+                } else {
+                    SurfaceTheme {
+                        fill_r: 246,
+                        fill_g: 248,
+                        fill_b: 251,
+                        border_r: 198,
+                        border_g: 206,
+                        border_b: 218,
+                        base_border_a: 180,
+                        primary_rgb: (15, 23, 42),
+                        muted_rgb: (100, 116, 139),
+                        line_px: 0x80_58_62_70,
+                        track_px: 0xFF_DC_E2_EC,
+                        bar_fill_px: 0xFF_33_41_55,
+                    }
+                }
+            }
+            WidgetColorStyle::OledBlack => SurfaceTheme {
+                fill_r: 0,
+                fill_g: 0,
+                fill_b: 0,
+                border_r: 44,
+                border_g: 52,
+                border_b: 68,
+                base_border_a: 150,
+                primary_rgb: (255, 255, 255),
+                muted_rgb: (156, 168, 186),
+                line_px: 0x70_22_2A_36,
+                track_px: 0xFF_16_1B_24,
+                bar_fill_px: 0xFF_38_BD_F8,
+            },
+            WidgetColorStyle::OceanBreeze => SurfaceTheme {
+                fill_r: 9,
+                fill_g: 27,
+                fill_b: 41,
+                border_r: 36,
+                border_g: 98,
+                border_b: 128,
+                base_border_a: 170,
+                primary_rgb: (236, 254, 255),
+                muted_rgb: (125, 211, 252),
+                line_px: 0x70_16_4E_63,
+                track_px: 0xFF_11_38_4E,
+                bar_fill_px: 0xFF_22_D3_EE,
+            },
+            WidgetColorStyle::FrostedLight => SurfaceTheme {
+                fill_r: 247,
+                fill_g: 250,
+                fill_b: 254,
+                border_r: 186,
+                border_g: 198,
+                border_b: 216,
+                base_border_a: 195,
+                primary_rgb: (15, 23, 42),
+                muted_rgb: (71, 85, 105),
+                line_px: 0x80_94_A3_B8,
+                track_px: 0xFF_D8_E0_EC,
+                bar_fill_px: 0xFF_02_84_C7,
+            },
+        }
+    }
+
     impl LayeredSurface {
         fn new() -> Self {
             Self {
@@ -457,6 +553,7 @@ mod win_widget {
         fn paint_pill_background(
             &mut self,
             dark_theme: bool,
+            style: WidgetColorStyle,
             opacity_pct: u8,
             dpi: u32,
             separator_xs: &[i32],
@@ -471,11 +568,16 @@ mod win_widget {
                 core::slice::from_raw_parts_mut(self.bg_bits, (w * h) as usize)
             };
 
-            let (fill_r, fill_g, fill_b, border_r, border_g, border_b, base_border_a) = if dark_theme {
-                (22_u32, 25_u32, 31_u32, 68_u32, 76_u32, 92_u32, 130_u32)
-            } else {
-                (246_u32, 248_u32, 251_u32, 198_u32, 206_u32, 218_u32, 180_u32)
-            };
+            let st = surface_theme_for(dark_theme, style);
+            let (fill_r, fill_g, fill_b, border_r, border_g, border_b, base_border_a) = (
+                st.fill_r,
+                st.fill_g,
+                st.fill_b,
+                st.border_r,
+                st.border_g,
+                st.border_b,
+                st.base_border_a,
+            );
 
             // Keep interior alpha >= 2 so the whole pill area stays reliably clickable.
             let fill_a = ((opacity_pct as u32 * 238) / 100).max(2);
@@ -545,15 +647,18 @@ mod win_widget {
             }
         }
 
-        fn draw_horizontal_line(&mut self, x0: i32, x1: i32, y: i32, dark_theme: bool) {
+        fn draw_horizontal_line(
+            &mut self,
+            x0: i32,
+            x1: i32,
+            y: i32,
+            dark_theme: bool,
+            style: WidgetColorStyle,
+        ) {
             if self.bg_bits.is_null() || y < 0 || y >= self.height {
                 return;
             }
-            let px_val: u32 = if dark_theme {
-                0x60_1A_20_28
-            } else {
-                0x80_58_62_70
-            };
+            let px_val = surface_theme_for(dark_theme, style).line_px;
             let w = self.width;
             let bg_slice = unsafe {
                 core::slice::from_raw_parts_mut(self.bg_bits, (w * self.height) as usize)
@@ -565,7 +670,16 @@ mod win_widget {
             }
         }
 
-        fn draw_progress_bar(&mut self, x: i32, y: i32, w_bar: i32, h_bar: i32, ratio: f32, dark_theme: bool) {
+        fn draw_progress_bar(
+            &mut self,
+            x: i32,
+            y: i32,
+            w_bar: i32,
+            h_bar: i32,
+            ratio: f32,
+            dark_theme: bool,
+            style: WidgetColorStyle,
+        ) {
             if self.bg_bits.is_null() || w_bar <= 2 || h_bar <= 1 {
                 return;
             }
@@ -575,17 +689,12 @@ mod win_widget {
                     (self.width * self.height) as usize,
                 )
             };
-            let track_px: u32 = if dark_theme {
-                0xFF_26_2C_38
-            } else {
-                0xFF_DC_E2_EC
-            };
+            let st = surface_theme_for(dark_theme, style);
+            let track_px = st.track_px;
             let fill_px: u32 = if ratio >= 0.90 {
                 0xFF_E0_5A_5A
-            } else if dark_theme {
-                0xFF_94_A3_B8
             } else {
-                0xFF_33_41_55
+                st.bar_fill_px
             };
             let fill_w = ((w_bar as f32) * ratio.clamp(0.0, 1.0)).round() as i32;
             for py in y.max(0)..(y + h_bar).min(self.height) {
@@ -725,14 +834,12 @@ mod win_widget {
             if !self.surface.ensure_size(scale_w, total_h) {
                 return;
             }
+            let style = snap.config.color_style;
             self.surface
-                .paint_pill_background(dark_theme, 94, dpi, &[], 10.0);
+                .paint_pill_background(dark_theme, style, 95, dpi, &[], 10.0);
 
-            let (primary_rgb, muted_rgb) = if dark_theme {
-                ((241, 245, 249), (148, 163, 184))
-            } else {
-                ((15, 23, 42), (100, 116, 139))
-            };
+            let st = surface_theme_for(dark_theme, style);
+            let (primary_rgb, muted_rgb) = (st.primary_rgb, st.muted_rgb);
 
             let mut cur_y = pad;
             let mut wbuf = [0_u16; 96];
@@ -795,6 +902,7 @@ mod win_widget {
                     mul_div(4, dpi as i32, 96).max(3),
                     ratio,
                     dark_theme,
+                    style,
                 );
                 cur_y += mul_div(10, dpi as i32, 96);
             }
@@ -817,7 +925,7 @@ mod win_widget {
             cur_y += line_h + mul_div(4, dpi as i32, 96);
 
             self.surface
-                .draw_horizontal_line(pad, scale_w - pad, cur_y, dark_theme);
+                .draw_horizontal_line(pad, scale_w - pad, cur_y, dark_theme, style);
             cur_y += mul_div(7, dpi as i32, 96);
 
             let sec_len = encode_stack_str(&mut wbuf, "TOP NETWORK APPS");
@@ -1229,6 +1337,7 @@ mod win_widget {
 
             self.surface.paint_pill_background(
                 self.dark_theme,
+                cfg.color_style,
                 cfg.background_opacity,
                 dpi,
                 &seps[..sep_count],
@@ -1671,6 +1780,81 @@ mod win_widget {
                     ram_base
                 };
                 (rx_c, rx_c, tx_c, tx_c, lbl, cpu_val, ram_val)
+            }
+            WidgetColorStyle::OledBlack => {
+                let cpu_val = if cpu_pct >= 88.0 {
+                    (248, 113, 113)
+                } else if cpu_pct >= 72.0 {
+                    (251, 191, 36)
+                } else {
+                    (56, 189, 248)
+                };
+                let ram_val = if mem_pct >= 88.0 {
+                    (248, 113, 113)
+                } else if mem_pct >= 72.0 {
+                    (251, 191, 36)
+                } else {
+                    (192, 132, 252)
+                };
+                (
+                    (52, 211, 153),
+                    (255, 255, 255),
+                    (251, 191, 36),
+                    (255, 255, 255),
+                    (156, 168, 186),
+                    cpu_val,
+                    ram_val,
+                )
+            }
+            WidgetColorStyle::OceanBreeze => {
+                let cpu_val = if cpu_pct >= 88.0 {
+                    (248, 113, 113)
+                } else if cpu_pct >= 72.0 {
+                    (253, 224, 71)
+                } else {
+                    (103, 232, 249)
+                };
+                let ram_val = if mem_pct >= 88.0 {
+                    (248, 113, 113)
+                } else if mem_pct >= 72.0 {
+                    (253, 224, 71)
+                } else {
+                    (165, 243, 252)
+                };
+                (
+                    (52, 211, 153),
+                    (236, 254, 255),
+                    (253, 224, 71),
+                    (236, 254, 255),
+                    (125, 211, 252),
+                    cpu_val,
+                    ram_val,
+                )
+            }
+            WidgetColorStyle::FrostedLight => {
+                let cpu_val = if cpu_pct >= 88.0 {
+                    (220, 38, 38)
+                } else if cpu_pct >= 72.0 {
+                    (217, 119, 6)
+                } else {
+                    (2, 132, 199)
+                };
+                let ram_val = if mem_pct >= 88.0 {
+                    (220, 38, 38)
+                } else if mem_pct >= 72.0 {
+                    (217, 119, 6)
+                } else {
+                    (124, 58, 237)
+                };
+                (
+                    (5, 150, 105),
+                    (15, 23, 42),
+                    (217, 119, 6),
+                    (15, 23, 42),
+                    (71, 85, 105),
+                    cpu_val,
+                    ram_val,
+                )
             }
         }
     }

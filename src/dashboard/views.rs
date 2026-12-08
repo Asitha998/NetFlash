@@ -7,8 +7,8 @@ use gpui::{
 
 use crate::app_tracker::{AppTrackingMode, AppUsageEntry};
 use crate::config::{
-    AppConfig, RateUnit, SpeedRowOrder, TaskbarFont, TaskbarFontWeight, WidgetColorStyle,
-    WidgetLayout,
+    AppConfig, DashboardTheme, RateUnit, SpeedRowOrder, TaskbarFont, TaskbarFontWeight,
+    WidgetColorStyle, WidgetLayout,
 };
 use crate::dashboard::{DashboardTab, NetFlashDashboard, charts, theme, updater};
 use crate::ipc::HistoryRange;
@@ -237,11 +237,7 @@ impl NetFlashDashboard {
                     ))
                     .child(spec_row(
                         "Style",
-                        match self.config.color_style {
-                            WidgetColorStyle::CleanMonochrome => "Monochrome",
-                            WidgetColorStyle::SubtleAccent => "Accents",
-                        }
-                        .to_string(),
+                        self.config.color_style.label().to_string(),
                     )),
             )
     }
@@ -1096,6 +1092,89 @@ impl NetFlashDashboard {
             .flex_col()
             .gap(if compact { px(16.0) } else { px(20.0) })
             .child(panel(
+                "Dashboard Theme",
+                Some(SharedString::from(cfg.dashboard_theme.label())),
+                option_row(
+                    compact,
+                    "Appearance Preset",
+                    "Switch the dashboard between dark, OLED black, and light themes",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(segmented_option(
+                                    "dash-theme-obsidian",
+                                    DashboardTheme::ObsidianDark.label(),
+                                    cfg.dashboard_theme == DashboardTheme::ObsidianDark,
+                                    cx,
+                                    |this, cx| {
+                                        let mut next = this.config.clone();
+                                        next.dashboard_theme = DashboardTheme::ObsidianDark;
+                                        this.apply_config_change(next, cx);
+                                    },
+                                ))
+                                .child(segmented_option(
+                                    "dash-theme-oled",
+                                    DashboardTheme::OledBlack.label(),
+                                    cfg.dashboard_theme == DashboardTheme::OledBlack,
+                                    cx,
+                                    |this, cx| {
+                                        let mut next = this.config.clone();
+                                        next.dashboard_theme = DashboardTheme::OledBlack;
+                                        this.apply_config_change(next, cx);
+                                    },
+                                ))
+                                .child(segmented_option(
+                                    "dash-theme-midnight",
+                                    DashboardTheme::MidnightSlate.label(),
+                                    cfg.dashboard_theme == DashboardTheme::MidnightSlate,
+                                    cx,
+                                    |this, cx| {
+                                        let mut next = this.config.clone();
+                                        next.dashboard_theme = DashboardTheme::MidnightSlate;
+                                        this.apply_config_change(next, cx);
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(segmented_option(
+                                    "dash-theme-daylight",
+                                    DashboardTheme::DaylightLight.label(),
+                                    cfg.dashboard_theme == DashboardTheme::DaylightLight,
+                                    cx,
+                                    |this, cx| {
+                                        let mut next = this.config.clone();
+                                        next.dashboard_theme = DashboardTheme::DaylightLight;
+                                        this.apply_config_change(next, cx);
+                                    },
+                                ))
+                                .child(segmented_option(
+                                    "dash-theme-paper",
+                                    DashboardTheme::PaperWarm.label(),
+                                    cfg.dashboard_theme == DashboardTheme::PaperWarm,
+                                    cx,
+                                    |this, cx| {
+                                        let mut next = this.config.clone();
+                                        next.dashboard_theme = DashboardTheme::PaperWarm;
+                                        this.apply_config_change(next, cx);
+                                    },
+                                )),
+                        ),
+                ),
+            ))
+            .child(panel(
                 "Taskbar Speed Widget",
                 Some(SharedString::from("Live-synced via Named Pipe")),
                 div()
@@ -1210,35 +1289,82 @@ impl NetFlashDashboard {
                     ))
                     .child(option_row(
                         compact,
-                        "Color Theme",
-                        "Choose clean monochrome Windows 11 styling or subtle pastel accents",
+                        "Taskbar & Hover Summary Theme",
+                        "Choose the color theme for both the taskbar speed pill and hover summary flyout",
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
+                            .flex_col()
+                            .items_start()
                             .gap_1p5()
-                            .child(segmented_option(
-                                "style-mono",
-                                "Clean Monochrome",
-                                cfg.color_style == WidgetColorStyle::CleanMonochrome,
-                                cx,
-                                |this, cx| {
-                                    let mut next = this.config.clone();
-                                    next.color_style = WidgetColorStyle::CleanMonochrome;
-                                    this.apply_config_change(next, cx);
-                                },
-                            ))
-                            .child(segmented_option(
-                                "style-accent",
-                                "Subtle Accents",
-                                cfg.color_style == WidgetColorStyle::SubtleAccent,
-                                cx,
-                                |this, cx| {
-                                    let mut next = this.config.clone();
-                                    next.color_style = WidgetColorStyle::SubtleAccent;
-                                    this.apply_config_change(next, cx);
-                                },
-                            )),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(segmented_option(
+                                        "style-mono",
+                                        WidgetColorStyle::CleanMonochrome.label(),
+                                        cfg.color_style == WidgetColorStyle::CleanMonochrome,
+                                        cx,
+                                        |this, cx| {
+                                            let mut next = this.config.clone();
+                                            next.color_style = WidgetColorStyle::CleanMonochrome;
+                                            this.apply_config_change(next, cx);
+                                        },
+                                    ))
+                                    .child(segmented_option(
+                                        "style-accent",
+                                        WidgetColorStyle::SubtleAccent.label(),
+                                        cfg.color_style == WidgetColorStyle::SubtleAccent,
+                                        cx,
+                                        |this, cx| {
+                                            let mut next = this.config.clone();
+                                            next.color_style = WidgetColorStyle::SubtleAccent;
+                                            this.apply_config_change(next, cx);
+                                        },
+                                    ))
+                                    .child(segmented_option(
+                                        "style-oled",
+                                        WidgetColorStyle::OledBlack.label(),
+                                        cfg.color_style == WidgetColorStyle::OledBlack,
+                                        cx,
+                                        |this, cx| {
+                                            let mut next = this.config.clone();
+                                            next.color_style = WidgetColorStyle::OledBlack;
+                                            this.apply_config_change(next, cx);
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(segmented_option(
+                                        "style-ocean",
+                                        WidgetColorStyle::OceanBreeze.label(),
+                                        cfg.color_style == WidgetColorStyle::OceanBreeze,
+                                        cx,
+                                        |this, cx| {
+                                            let mut next = this.config.clone();
+                                            next.color_style = WidgetColorStyle::OceanBreeze;
+                                            this.apply_config_change(next, cx);
+                                        },
+                                    ))
+                                    .child(segmented_option(
+                                        "style-frosted",
+                                        WidgetColorStyle::FrostedLight.label(),
+                                        cfg.color_style == WidgetColorStyle::FrostedLight,
+                                        cx,
+                                        |this, cx| {
+                                            let mut next = this.config.clone();
+                                            next.color_style = WidgetColorStyle::FrostedLight;
+                                            this.apply_config_change(next, cx);
+                                        },
+                                    )),
+                            ),
                     ))
                     .child(option_row(
                         compact,
@@ -2110,8 +2236,6 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
     let unit = cfg.rate_unit;
     let rx_text = telemetry::format_rate(sample.rx_bps, unit);
     let tx_text = telemetry::format_rate(sample.tx_bps, unit);
-    let accent_mode = cfg.color_style == WidgetColorStyle::SubtleAccent;
-
     let gpui_weight = match cfg.font_weight {
         TaskbarFontWeight::Light => FontWeight::LIGHT,
         TaskbarFontWeight::Regular => FontWeight::NORMAL,
@@ -2120,25 +2244,55 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
         TaskbarFontWeight::Bold => FontWeight::BOLD,
     };
 
-    let up_col = if accent_mode {
-        theme::ACCENT_AMBER
-    } else {
-        theme::TEXT_PRIMARY
-    };
-    let down_col = if accent_mode {
-        theme::ACCENT_EMERALD
-    } else {
-        theme::TEXT_PRIMARY
-    };
-    let cpu_col = if accent_mode {
-        theme::usage_hex(sample.cpu_pct, theme::ACCENT_CYAN)
-    } else {
-        theme::TEXT_PRIMARY
-    };
-    let ram_col = if accent_mode {
-        theme::usage_hex(sample.mem_pct, theme::ACCENT_VIOLET)
-    } else {
-        theme::TEXT_PRIMARY
+    let (bg_hex, border_hex, up_col, down_col, cpu_col, ram_col) = match cfg.color_style {
+        WidgetColorStyle::CleanMonochrome => (
+            0x16191f,
+            0x444c5c,
+            0xf1f5f9,
+            0xf1f5f9,
+            0xf1f5f9,
+            0xf1f5f9,
+        ),
+        WidgetColorStyle::SubtleAccent => (
+            0x16191f,
+            0x444c5c,
+            0xfcd34d,
+            0x6ee7b7,
+            if sample.cpu_pct >= 88.0 {
+                0xf87171
+            } else {
+                0x7dd3fc
+            },
+            if sample.mem_pct >= 88.0 {
+                0xf87171
+            } else {
+                0xc4b5fd
+            },
+        ),
+        WidgetColorStyle::OledBlack => (
+            0x000000,
+            0x2c3444,
+            0xfbbf24,
+            0x34d399,
+            0x38bdf8,
+            0xc084fc,
+        ),
+        WidgetColorStyle::OceanBreeze => (
+            0x091b29,
+            0x246280,
+            0xfde047,
+            0x34d399,
+            0x67e8f9,
+            0xa5f3fc,
+        ),
+        WidgetColorStyle::FrostedLight => (
+            0xf7fafe,
+            0xbac6d8,
+            0xd97706,
+            0x059669,
+            0x0284c7,
+            0x7c3aed,
+        ),
     };
 
     let bg_alpha = ((cfg.background_opacity as u32 * 235) / 100).clamp(12, 240) as u8;
@@ -2148,9 +2302,9 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
         .px_3()
         .py_1p5()
         .rounded_lg()
-        .bg(theme::color_alpha(0x16191f, bg_alpha))
+        .bg(theme::color_alpha(bg_hex, bg_alpha))
         .border_1()
-        .border_color(theme::color_alpha(0x444c5c, if cfg.background_opacity == 0 { 28 } else { 140 }))
+        .border_color(theme::color_alpha(border_hex, if cfg.background_opacity == 0 { 28 } else { 160 }))
         .font_family(cfg.font_family.face_name())
         .text_size(font_px)
         .font_weight(gpui_weight)

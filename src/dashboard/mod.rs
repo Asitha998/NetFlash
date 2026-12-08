@@ -701,6 +701,7 @@ fn apply_dashboard_window_icon() {}
 
 impl Render for NetFlashDashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::set_active(self.config.dashboard_theme);
         let viewport_w = f32::from(window.viewport_size().width);
         let body = match self.active_tab {
             DashboardTab::Overview => self.render_overview(viewport_w).into_any_element(),

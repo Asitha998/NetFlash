@@ -1,6 +1,6 @@
 [package]
 name = "netflash"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 build = "build.rs"
 description = "Ultra-lightweight Windows taskbar network & system monitor with an on-demand GPUI dashboard"

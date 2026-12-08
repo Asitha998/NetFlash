@@ -32,7 +32,7 @@ impl Default for RateUnit {
     }
 }
 
-/// Taskbar widget color palette aesthetic.
+/// Taskbar widget and hover summary color palette aesthetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
@@ -40,6 +40,59 @@ pub enum WidgetColorStyle {
     #[default]
     CleanMonochrome = 0,
     SubtleAccent = 1,
+    OledBlack = 2,
+    OceanBreeze = 3,
+    FrostedLight = 4,
+}
+
+impl WidgetColorStyle {
+    /// Returns the human-readable Settings label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CleanMonochrome => "Clean Monochrome",
+            Self::SubtleAccent => "Subtle Accents",
+            Self::OledBlack => "OLED Black",
+            Self::OceanBreeze => "Ocean Breeze",
+            Self::FrostedLight => "Frosted Light",
+        }
+    }
+}
+
+/// Dashboard color theme preset supporting dark, OLED black, and light modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum DashboardTheme {
+    #[default]
+    ObsidianDark = 0,
+    OledBlack = 1,
+    MidnightSlate = 2,
+    DaylightLight = 3,
+    PaperWarm = 4,
+}
+
+impl DashboardTheme {
+    /// Converts a raw byte index (clamped/defaulting to `ObsidianDark`).
+    pub const fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::OledBlack,
+            2 => Self::MidnightSlate,
+            3 => Self::DaylightLight,
+            4 => Self::PaperWarm,
+            _ => Self::ObsidianDark,
+        }
+    }
+
+    /// Returns the human-readable Settings label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ObsidianDark => "Obsidian Dark",
+            Self::OledBlack => "OLED Black",
+            Self::MidnightSlate => "Midnight Slate",
+            Self::DaylightLight => "Daylight Light",
+            Self::PaperWarm => "Warm Paper",
+        }
+    }
 }
 
 /// Font family options for the native Win32 taskbar widget and hover flyout.
@@ -139,6 +192,7 @@ pub struct AppConfig {
     pub show_ram: bool,
     pub layout: WidgetLayout,
     pub color_style: WidgetColorStyle,
+    pub dashboard_theme: DashboardTheme,
     pub speed_order: SpeedRowOrder,
     pub show_hover_flyout: bool,
     pub track_app_usage: bool,
@@ -166,6 +220,7 @@ impl Default for AppConfig {
             show_ram: false,
             layout: WidgetLayout::CompactTwoLine,
             color_style: WidgetColorStyle::CleanMonochrome,
+            dashboard_theme: DashboardTheme::ObsidianDark,
             speed_order: SpeedRowOrder::UploadTop,
             show_hover_flyout: true,
             track_app_usage: true,
@@ -588,6 +643,7 @@ mod tests {
         assert!(!cfg.show_ram);
         assert_eq!(cfg.layout, WidgetLayout::CompactTwoLine);
         assert_eq!(cfg.color_style, WidgetColorStyle::CleanMonochrome);
+        assert_eq!(cfg.dashboard_theme, DashboardTheme::ObsidianDark);
         assert_eq!(cfg.speed_order, SpeedRowOrder::UploadTop);
         assert!(cfg.show_hover_flyout);
         assert!(cfg.track_app_usage);
@@ -640,7 +696,8 @@ mod tests {
             show_cpu: true,
             show_ram: true,
             layout: WidgetLayout::SingleLine,
-            color_style: WidgetColorStyle::SubtleAccent,
+            color_style: WidgetColorStyle::OceanBreeze,
+            dashboard_theme: DashboardTheme::DaylightLight,
             speed_order: SpeedRowOrder::DownloadTop,
             show_hover_flyout: false,
             track_app_usage: false,
@@ -671,6 +728,8 @@ mod tests {
         assert_eq!(legacy_loaded.font_family, TaskbarFont::SegoeUi);
         assert_eq!(legacy_loaded.font_weight, TaskbarFontWeight::Regular);
         assert_eq!(legacy_loaded.speed_order, SpeedRowOrder::UploadTop);
+        assert_eq!(legacy_loaded.color_style, WidgetColorStyle::CleanMonochrome);
+        assert_eq!(legacy_loaded.dashboard_theme, DashboardTheme::ObsidianDark);
         assert!(!legacy_loaded.exact_app_tracking);
         assert!(!legacy_loaded.show_prerelease_updates);
         assert_eq!(legacy_loaded.suppressed_update_version, None);
