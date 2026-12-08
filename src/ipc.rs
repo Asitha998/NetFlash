@@ -636,12 +636,6 @@ mod win_pipe {
         send_request_to_pipe(&pipe_w, req)
     }
 
-    /// Sends one request to the pre-SID legacy fixed pipe during an older-binary handoff.
-    pub fn send_request_to_legacy_pipe(req: &IpcRequest) -> Result<IpcResponse, String> {
-        let pipe_w = to_wide_null(LEGACY_PIPE_NAME);
-        send_request_to_pipe(&pipe_w, req)
-    }
-
     fn wake_pipe_at(target_pipe: &str) {
         let pipe_w = to_wide_null(target_pipe);
         let handle = unsafe {
@@ -825,10 +819,6 @@ mod win_pipe {
         Err("Windows Named Pipes are only supported on Windows".to_string())
     }
 
-    pub fn send_request_to_legacy_pipe(_req: &IpcRequest) -> Result<IpcResponse, String> {
-        Err("Windows Named Pipes are only supported on Windows".to_string())
-    }
-
     pub fn wake_pipe_server() {}
 
     pub fn run_pipe_server<F>(_stop_flag: Arc<AtomicBool>, _handler: F)
@@ -838,9 +828,7 @@ mod win_pipe {
     }
 }
 
-pub use win_pipe::{
-    run_pipe_server, send_request, send_request_to_legacy_pipe, wake_pipe_server,
-};
+pub use win_pipe::{run_pipe_server, send_request, wake_pipe_server};
 
 #[cfg(test)]
 mod tests {

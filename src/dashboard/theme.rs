@@ -295,8 +295,9 @@ pub fn hsla_alpha(hex: u32, alpha: f32) -> Hsla {
 }
 
 /// Unified low-opacity 1px hairline border color for cards and inner dividers.
-pub fn hairline_border() -> Hsla {
-    hsla_alpha(BORDER, active_palette().border_alpha)
+pub fn hairline_border() -> Rgba {
+    let alpha = (active_palette().border_alpha * 255.0).round() as u8;
+    color_alpha(BORDER, alpha)
 }
 
 /// Selects a semantic hex color based on utilization thresholds (70% warn, 85% critical).

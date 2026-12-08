@@ -977,7 +977,7 @@ impl NetFlashDashboard {
                                     .pl(px(64.0))
                                     .flex()
                                     .flex_row()
-                                    .items_stretch()
+                                    .items_start()
                                     .children(bar_hits),
                             ),
                     )
@@ -3157,7 +3157,8 @@ fn app_usage_row(
     row.child(
         div()
             .absolute()
-            .inset_y_0()
+            .top_0()
+            .bottom_0()
             .left_0()
             .w(relative(share_ratio))
             .bg(theme::hsla_alpha(theme::ACCENT_CYAN, 0.06)),
@@ -3381,7 +3382,7 @@ fn range_pill(
         .border_color(if active {
             theme::hairline_border()
         } else {
-            theme::hsla_alpha(0x000000, 0.0)
+            theme::color_alpha(0x000000, 0)
         })
         .text_size(px(theme::TEXT_SECONDARY_PX))
         .font_weight(if active {
@@ -3436,7 +3437,7 @@ fn segmented_option(
         .border_color(if active {
             theme::color_alpha(theme::ACCENT_CYAN, 110)
         } else {
-            theme::hsla_alpha(0x000000, 0.0)
+            theme::color_alpha(0x000000, 0)
         })
         .text_size(px(theme::TEXT_SECONDARY_PX))
         .font_weight(if active {

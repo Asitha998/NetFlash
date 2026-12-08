@@ -332,7 +332,7 @@ fn dual_series_with_axes(
                 .w_full()
                 .flex()
                 .flex_row()
-                .items_stretch()
+                .items_start()
                 .child(y_axis_col)
                 .child(plot_canvas),
         );
@@ -490,7 +490,7 @@ pub fn transfer_bar_chart_plot(
         .w_full()
         .flex()
         .flex_row()
-        .items_stretch()
+        .items_start()
         .child(
             div()
                 .w(px(64.0))
