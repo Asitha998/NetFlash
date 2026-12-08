@@ -1,6 +1,6 @@
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
 
-use crate::app_tracker::AppUsageEntry;
+use crate::app_tracker::{AppTrackingMode, AppUsageEntry};
 use crate::config::{
     AppConfig, RateUnit, SpeedRowOrder, TaskbarFont, TaskbarFontWeight, WidgetColorStyle,
     WidgetLayout,
@@ -438,11 +438,14 @@ impl NetFlashDashboard {
 
         let app_mode_badge = if !self.config.track_app_usage {
             "Disabled in Settings"
-        } else if self.live.exact_app_counters {
-            "TCP EStats + Process I/O"
         } else {
-            "Socket + Process I/O"
+            match self.live.app_tracking_mode {
+                AppTrackingMode::ExactActive => "Exact TCP EStats",
+                AppTrackingMode::ExactRequestedButNotElevated => "Estimate (Not Elevated)",
+                AppTrackingMode::Estimate => "Estimate (Socket + Process I/O)",
+            }
         };
+        let show_estimate_badge = self.live.app_tracking_mode != AppTrackingMode::ExactActive;
 
         let mut col = div()
             .w_full()
@@ -652,7 +655,8 @@ impl NetFlashDashboard {
                         .child("No active application traffic detected yet.")
                         .into_any_element()
                 } else {
-                    app_table_container(true, compact, live_app_rows).into_any_element()
+                    app_table_container(true, compact, show_estimate_badge, live_app_rows)
+                        .into_any_element()
                 },
             ))
             .child(panel(
@@ -933,7 +937,13 @@ impl NetFlashDashboard {
                         .child("No application network history recorded for this period yet.")
                         .into_any_element()
                 } else {
-                    app_table_container(false, compact, history_app_rows).into_any_element()
+                    app_table_container(
+                        false,
+                        compact,
+                        self.live.app_tracking_mode != AppTrackingMode::ExactActive,
+                        history_app_rows,
+                    )
+                    .into_any_element()
                 },
             ))
             .child(panel(
@@ -1367,6 +1377,11 @@ impl NetFlashDashboard {
                             next.track_app_usage = !next.track_app_usage;
                             this.apply_config_change(next, cx);
                         },
+                    ))
+                    .child(exact_tracking_setting_row(
+                        cfg.exact_app_tracking,
+                        self.live.app_tracking_mode,
+                        cx,
                     ))
                     .child(option_row(
                         compact,
@@ -2057,6 +2072,7 @@ fn summary_stat_card(
 fn app_table_container(
     show_live_rates: bool,
     compact: bool,
+    show_estimate_badge: bool,
     rows: Vec<AnyElement>,
 ) -> impl IntoElement {
     let header = div()
@@ -2072,7 +2088,28 @@ fn app_table_container(
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::color(theme::TEXT_MUTED))
-        .child(div().flex_1().min_w_0().child("APPLICATION"))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child("APPLICATION")
+                .children(show_estimate_badge.then(|| {
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(theme::color_alpha(theme::ACCENT_AMBER, 24))
+                        .border_1()
+                        .border_color(theme::color_alpha(theme::ACCENT_AMBER, 85))
+                        .text_color(theme::color(theme::ACCENT_AMBER))
+                        .child("Estimate")
+                })),
+        )
         .child(
             div()
                 .flex_shrink_0()
@@ -2504,6 +2541,116 @@ fn option_row(
                     .child(controls),
             )
     }
+}
+
+fn exact_tracking_setting_row(
+    enabled: bool,
+    mode: AppTrackingMode,
+    cx: &mut Context<NetFlashDashboard>,
+) -> impl IntoElement {
+    let (badge_text, badge_hex) = match mode {
+        AppTrackingMode::Estimate => ("Estimate", theme::TEXT_SECONDARY),
+        AppTrackingMode::ExactActive => ("Exact Active", theme::ACCENT_EMERALD),
+        AppTrackingMode::ExactRequestedButNotElevated => ("Not Elevated", theme::ACCENT_AMBER),
+    };
+
+    div()
+        .id("set-exact-app-tracking")
+        .w_full()
+        .flex_shrink_0()
+        .p_3()
+        .rounded_lg()
+        .bg(theme::color(theme::BG_SURFACE))
+        .border_1()
+        .border_color(theme::color(theme::BORDER_SUBTLE))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::color(theme::BG_ELEVATED)))
+        .on_click(cx.listener(|this, _, _, cx| {
+            let mut next = this.config.clone();
+            next.exact_app_tracking = !next.exact_app_tracking;
+            this.apply_config_change(next, cx);
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::color(theme::TEXT_PRIMARY))
+                        .child("Exact per-app tracking (requires administrator permission)"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::color(theme::TEXT_MUTED))
+                        .child("Without administrator rights, per-app numbers are estimates while total usage stays exact."),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(theme::color_alpha(badge_hex, 26))
+                        .border_1()
+                        .border_color(theme::color_alpha(badge_hex, 90))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::color(badge_hex))
+                        .child(badge_text),
+                )
+                .child({
+                    let track = div()
+                        .flex_shrink_0()
+                        .w(px(44.0))
+                        .h(px(24.0))
+                        .p_0p5()
+                        .rounded_full()
+                        .bg(if enabled {
+                            theme::color(theme::ACCENT_EMERALD)
+                        } else {
+                            theme::color(theme::BG_ELEVATED)
+                        })
+                        .border_1()
+                        .border_color(if enabled {
+                            theme::color(theme::ACCENT_EMERALD)
+                        } else {
+                            theme::color(theme::BORDER_HIGHLIGHT)
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center();
+                    let track = if enabled {
+                        track.justify_end()
+                    } else {
+                        track.justify_start()
+                    };
+                    track.child(
+                        div()
+                            .size_4()
+                            .rounded_full()
+                            .bg(theme::color(theme::TEXT_PRIMARY)),
+                    )
+                }),
+        )
 }
 
 fn toggle_setting_row(

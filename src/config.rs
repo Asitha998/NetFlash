@@ -142,6 +142,7 @@ pub struct AppConfig {
     pub speed_order: SpeedRowOrder,
     pub show_hover_flyout: bool,
     pub track_app_usage: bool,
+    pub exact_app_tracking: bool,
     pub daily_budget_gb: u32,
     pub rate_unit: RateUnit,
     pub font_family: TaskbarFont,
@@ -166,6 +167,7 @@ impl Default for AppConfig {
             speed_order: SpeedRowOrder::UploadTop,
             show_hover_flyout: true,
             track_app_usage: true,
+            exact_app_tracking: false,
             daily_budget_gb: 0,
             rate_unit: RateUnit::BytesPerSec,
             font_family: TaskbarFont::SegoeUi,
@@ -574,6 +576,7 @@ mod tests {
         assert_eq!(cfg.speed_order, SpeedRowOrder::UploadTop);
         assert!(cfg.show_hover_flyout);
         assert!(cfg.track_app_usage);
+        assert!(!cfg.exact_app_tracking);
         assert_eq!(cfg.daily_budget_gb, 0);
         assert_eq!(cfg.rate_unit, RateUnit::BytesPerSec);
         assert_eq!(cfg.font_family, TaskbarFont::SegoeUi);
@@ -622,6 +625,7 @@ mod tests {
             speed_order: SpeedRowOrder::DownloadTop,
             show_hover_flyout: false,
             track_app_usage: false,
+            exact_app_tracking: true,
             daily_budget_gb: 25,
             rate_unit: RateUnit::BitsPerSec,
             font_family: TaskbarFont::CascadiaMono,
@@ -646,6 +650,7 @@ mod tests {
         assert_eq!(legacy_loaded.font_family, TaskbarFont::SegoeUi);
         assert_eq!(legacy_loaded.font_weight, TaskbarFontWeight::Regular);
         assert_eq!(legacy_loaded.speed_order, SpeedRowOrder::UploadTop);
+        assert!(!legacy_loaded.exact_app_tracking);
 
         let _ = fs::remove_dir_all(&dir);
     }

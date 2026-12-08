@@ -13,7 +13,7 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 
-use crate::app_tracker::PersistentAppHistory;
+use crate::app_tracker::{self, AppTrackingMode, PersistentAppHistory};
 use crate::config::{self, AppConfig};
 use crate::ipc::{
     self, HistoryPayload, HistoryRange, IpcRequest, IpcResponse, LiveSnapshot,
@@ -72,6 +72,7 @@ impl NetFlashDashboard {
                     today_tx_bytes: today_tx,
                     top_apps: Vec::new(),
                     exact_app_counters: false,
+                    app_tracking_mode: standalone_app_tracking_mode(&initial_cfg),
                 };
                 (snap, false)
             }
@@ -146,6 +147,9 @@ impl NetFlashDashboard {
                                     today_tx_bytes: today_tx,
                                     top_apps: Vec::new(),
                                     exact_app_counters: false,
+                                    app_tracking_mode: standalone_app_tracking_mode(
+                                        &AppConfig::load(),
+                                    ),
                                 };
                                 (snap, false)
                             }
@@ -401,6 +405,16 @@ impl NetFlashDashboard {
             }
             _ => {}
         }
+    }
+}
+
+fn standalone_app_tracking_mode(cfg: &AppConfig) -> AppTrackingMode {
+    if !cfg.exact_app_tracking {
+        AppTrackingMode::Estimate
+    } else if app_tracker::is_process_elevated() {
+        AppTrackingMode::ExactActive
+    } else {
+        AppTrackingMode::ExactRequestedButNotElevated
     }
 }
 

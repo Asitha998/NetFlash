@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -8,7 +9,9 @@ use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
-use crate::app_tracker::{AppNetworkTracker, FlyoutAppSlot, PersistentAppHistory};
+use crate::app_tracker::{
+    AppNetworkTracker, AppTrackingMode, FlyoutAppSlot, PersistentAppHistory,
+};
 use crate::config::{self, AppConfig};
 use crate::ipc::{
     self, HistoryPayload, HistoryRange, IpcRequest, IpcResponse, LiveSnapshot,
@@ -134,7 +137,9 @@ pub fn run_daemon() {
                     .is_some_and(|cur| !config::files_identical(cur, &installed_exe));
 
             if is_newer_binary {
-                let _ = ipc::send_request(&IpcRequest::QuitDaemon);
+                if ipc::send_request(&IpcRequest::QuitDaemon).is_err() {
+                    let _ = ipc::send_request_to_legacy_pipe(&IpcRequest::QuitDaemon);
+                }
                 let mut acquired = None;
                 for _ in 0..30 {
                     std::thread::sleep(Duration::from_millis(100));
@@ -146,7 +151,9 @@ pub fn run_daemon() {
                 match acquired {
                     Some(guard) => guard,
                     None => {
-                        let _ = config::sync_windows_startup(true);
+                        if let Some(ref cur) = current_exe {
+                            let _ = config::install_to_appdata_from(cur, &installed_exe);
+                        }
                         let _ = ipc::send_request(&IpcRequest::FocusDashboard);
                         return;
                     }
@@ -158,7 +165,12 @@ pub fn run_daemon() {
         }
     };
 
-    if needs_handoff && config::sync_windows_startup(true).is_ok() && installed_exe.exists() {
+    if needs_handoff
+        && current_exe
+            .as_ref()
+            .is_some_and(|cur| config::install_to_appdata_from(cur, &installed_exe).is_ok())
+        && installed_exe.exists()
+    {
         drop(mutex_guard);
         if std::process::Command::new(&installed_exe)
             .arg("--no-handoff")
@@ -187,7 +199,7 @@ pub fn run_daemon() {
     let mut flyout_apps = [FlyoutAppSlot::default(); 4];
     let mut flyout_app_count = 0;
     if initial_config.track_app_usage {
-        app_tracker.poll(0, 0, 1.0);
+        app_tracker.poll(0, 0, 1.0, initial_config.exact_app_tracking);
         flyout_app_count = app_tracker.fill_flyout_slots(&mut flyout_apps);
     }
 
@@ -211,38 +223,19 @@ pub fn run_daemon() {
     wait_for_shell_tray_ready(Duration::from_secs(10));
 
     let tray_glyph = build_tray_icon();
-    let mut _tray_icon: Option<TrayIcon> = None;
-    let mut built_handles: Option<TrayMenuHandles> = None;
-    for attempt in 0..5 {
-        let (tray_menu, handles) = create_tray_menu(&initial_config);
-        match TrayIconBuilder::new()
-            .with_icon(tray_glyph.clone())
-            .with_tooltip("NetFlash \u{2014} Network & System Monitor")
-            .with_menu(Box::new(tray_menu))
-            .build()
-        {
-            Ok(icon) => {
-                _tray_icon = Some(icon);
-                built_handles = Some(handles);
-                break;
-            }
-            Err(_) if attempt < 4 => {
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            Err(_) => {
-                built_handles = Some(handles);
-            }
-        }
-    }
-
-    let menu_handles =
-        Rc::new(built_handles.unwrap_or_else(|| create_tray_menu(&initial_config).1));
+    let (initial_tray, initial_handles) = build_tray_with_retries(&initial_config, &tray_glyph, 5);
+    let tray_icon_cell = Rc::new(RefCell::new(initial_tray));
+    let menu_handles = Rc::new(RefCell::new(initial_handles));
 
     let launch_throttle = Arc::new(LaunchThrottle::new());
     let shared_for_read = Arc::clone(&shared);
     let shared_for_menu = Arc::clone(&shared);
+    let shared_for_taskbar = Arc::clone(&shared);
     let menu_for_poll = Rc::clone(&menu_handles);
     let menu_for_sync = Rc::clone(&menu_handles);
+    let menu_for_taskbar = Rc::clone(&menu_handles);
+    let tray_for_taskbar = Rc::clone(&tray_icon_cell);
+    let glyph_for_taskbar = tray_glyph.clone();
     let throttle_for_click = Arc::clone(&launch_throttle);
     let throttle_for_tray = Arc::clone(&launch_throttle);
 
@@ -286,31 +279,32 @@ pub fn run_daemon() {
                 }
             }
 
+            let handles = menu_for_poll.borrow();
             while let Ok(menu_ev) = MenuEvent::receiver().try_recv() {
                 let id = &menu_ev.id;
-                if id == menu_for_poll.open_item.id() {
+                if id == handles.open_item.id() {
                     open_or_focus_dashboard(&throttle_for_tray);
-                } else if id == menu_for_poll.quit_item.id() {
+                } else if id == handles.quit_item.id() {
                     if let Some(hwnd) = *hwnd_slot_tray.lock().unwrap_or_else(|e| e.into_inner()) {
                         hwnd.post_message(WM_APP_QUIT);
                     }
-                } else if id == menu_for_poll.show_widget_item.id() {
+                } else if id == handles.show_widget_item.id() {
                     update_daemon_flag(&shared_for_menu, &hwnd_slot_tray, |cfg| {
                         cfg.show_taskbar_widget = !cfg.show_taskbar_widget;
                     });
-                } else if id == menu_for_poll.show_cpu_item.id() {
+                } else if id == handles.show_cpu_item.id() {
                     update_daemon_flag(&shared_for_menu, &hwnd_slot_tray, |cfg| {
                         cfg.show_cpu = !cfg.show_cpu;
                     });
-                } else if id == menu_for_poll.show_ram_item.id() {
+                } else if id == handles.show_ram_item.id() {
                     update_daemon_flag(&shared_for_menu, &hwnd_slot_tray, |cfg| {
                         cfg.show_ram = !cfg.show_ram;
                     });
-                } else if id == menu_for_poll.show_flyout_item.id() {
+                } else if id == handles.show_flyout_item.id() {
                     update_daemon_flag(&shared_for_menu, &hwnd_slot_tray, |cfg| {
                         cfg.show_hover_flyout = !cfg.show_hover_flyout;
                     });
-                } else if id == menu_for_poll.startup_item.id() {
+                } else if id == handles.startup_item.id() {
                     let prev_startup = {
                         let guard = shared_for_menu.lock().unwrap_or_else(|e| e.into_inner());
                         guard.config.launch_at_startup
@@ -321,23 +315,29 @@ pub fn run_daemon() {
                             cfg.launch_at_startup = desired;
                         });
                     } else {
-                        menu_for_poll.startup_item.set_checked(prev_startup);
+                        handles.startup_item.set_checked(prev_startup);
                     }
                 }
             }
         }),
         sync_config_to_menu: Box::new(move |cfg| {
-            menu_for_sync
-                .show_widget_item
-                .set_checked(cfg.show_taskbar_widget);
-            menu_for_sync.show_cpu_item.set_checked(cfg.show_cpu);
-            menu_for_sync.show_ram_item.set_checked(cfg.show_ram);
-            menu_for_sync
-                .show_flyout_item
-                .set_checked(cfg.show_hover_flyout);
-            menu_for_sync
-                .startup_item
-                .set_checked(cfg.launch_at_startup);
+            let handles = menu_for_sync.borrow();
+            handles.show_widget_item.set_checked(cfg.show_taskbar_widget);
+            handles.show_cpu_item.set_checked(cfg.show_cpu);
+            handles.show_ram_item.set_checked(cfg.show_ram);
+            handles.show_flyout_item.set_checked(cfg.show_hover_flyout);
+            handles.startup_item.set_checked(cfg.launch_at_startup);
+        }),
+        on_taskbar_created: Box::new(move || {
+            let cfg_snap = {
+                let guard = shared_for_taskbar.lock().unwrap_or_else(|e| e.into_inner());
+                guard.config.clone()
+            };
+            *tray_for_taskbar.borrow_mut() = None;
+            wait_for_shell_tray_ready(Duration::from_secs(3));
+            let (new_tray, new_handles) = build_tray_with_retries(&cfg_snap, &glyph_for_taskbar, 3);
+            *tray_for_taskbar.borrow_mut() = new_tray;
+            *menu_for_taskbar.borrow_mut() = new_handles;
         }),
     };
 
@@ -395,7 +395,8 @@ pub fn run_daemon() {
                         guard.app_accum_rx = 0;
                         guard.app_accum_tx = 0;
 
-                        guard.app_tracker.poll(acc_rx, acc_tx, elapsed);
+                        let exact_req = guard.config.exact_app_tracking;
+                        guard.app_tracker.poll(acc_rx, acc_tx, elapsed, exact_req);
                         let mut flyout_buf = [FlyoutAppSlot::default(); 4];
                         let flyout_len = guard.app_tracker.fill_flyout_slots(&mut flyout_buf);
                         guard.flyout_apps = flyout_buf;
@@ -455,6 +456,9 @@ pub fn run_daemon() {
                 } else {
                     Vec::new()
                 };
+                let app_tracking_mode = guard
+                    .app_tracker
+                    .tracking_mode(guard.config.exact_app_tracking);
                 IpcResponse::Live(LiveSnapshot {
                     sample: guard.latest_sample,
                     stats: guard.collector.ring.session_stats(),
@@ -469,7 +473,8 @@ pub fn run_daemon() {
                         .today_base_tx
                         .saturating_add(guard.collector.unflushed_tx_bytes()),
                     top_apps,
-                    exact_app_counters: guard.app_tracker.exact_counters,
+                    exact_app_counters: app_tracking_mode == AppTrackingMode::ExactActive,
+                    app_tracking_mode,
                 })
             }
             IpcRequest::GetHistory { range } => {
@@ -597,6 +602,33 @@ pub fn run_daemon() {
             .app_history
             .record_deltas_and_append(&app_history_file, ts, &app_deltas);
     }
+}
+
+fn build_tray_with_retries(
+    cfg: &AppConfig,
+    icon_glyph: &Icon,
+    attempts: usize,
+) -> (Option<TrayIcon>, TrayMenuHandles) {
+    let mut last_handles = None;
+    for attempt in 0..attempts.max(1) {
+        let (tray_menu, handles) = create_tray_menu(cfg);
+        match TrayIconBuilder::new()
+            .with_icon(icon_glyph.clone())
+            .with_tooltip("NetFlash \u{2014} Network & System Monitor")
+            .with_menu(Box::new(tray_menu))
+            .build()
+        {
+            Ok(icon) => return (Some(icon), handles),
+            Err(_) if attempt + 1 < attempts => {
+                last_handles = Some(handles);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(_) => {
+                last_handles = Some(handles);
+            }
+        }
+    }
+    (None, last_handles.unwrap_or_else(|| create_tray_menu(cfg).1))
 }
 
 fn create_tray_menu(cfg: &AppConfig) -> (Menu, TrayMenuHandles) {

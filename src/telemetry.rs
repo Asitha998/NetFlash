@@ -64,6 +64,7 @@ pub struct SampleRingBuffer {
     samples: Box<[TelemetrySample; RING_CAPACITY]>,
     write_idx: usize,
     len: usize,
+    last_sub_count: u16,
 }
 
 impl SampleRingBuffer {
@@ -79,6 +80,7 @@ impl SampleRingBuffer {
             samples,
             write_idx: 0,
             len: 0,
+            last_sub_count: 0,
         }
     }
 
@@ -88,6 +90,66 @@ impl SampleRingBuffer {
         self.write_idx = (self.write_idx + 1) % RING_CAPACITY;
         if self.len < RING_CAPACITY {
             self.len += 1;
+        }
+        self.last_sub_count = 1;
+    }
+
+    /// Pushes a polled sample normalized to 1-second slots so 500/1000/2000 ms polling
+    /// always represents a true 1-hour ring and sleep/delay gaps are recorded as zero-rate slots.
+    pub fn push_normalized(&mut self, sample: TelemetrySample) {
+        if self.len == 0 {
+            self.push(sample);
+            return;
+        }
+        let last_idx = if self.write_idx == 0 {
+            RING_CAPACITY - 1
+        } else {
+            self.write_idx - 1
+        };
+        let last = self.samples[last_idx];
+
+        if sample.timestamp_unix <= last.timestamp_unix {
+            let n = (self.last_sub_count.max(1) as u64).saturating_add(1).min(16);
+            let nf = n as f32;
+            let prev_w = (n - 1) as f32;
+            self.samples[last_idx] = TelemetrySample {
+                timestamp_unix: last.timestamp_unix,
+                rx_bps: (last.rx_bps * (n - 1) + sample.rx_bps) / n,
+                tx_bps: (last.tx_bps * (n - 1) + sample.tx_bps) / n,
+                cpu_pct: (last.cpu_pct * prev_w + sample.cpu_pct) / nf,
+                mem_pct: (last.mem_pct * prev_w + sample.mem_pct) / nf,
+                mem_used_bytes: sample.mem_used_bytes,
+                mem_total_bytes: sample.mem_total_bytes,
+            };
+            self.last_sub_count = n as u16;
+            return;
+        }
+
+        let dt = sample.timestamp_unix - last.timestamp_unix;
+        if dt <= 4 {
+            for offset in 1..dt {
+                self.push(TelemetrySample {
+                    timestamp_unix: last.timestamp_unix + offset,
+                    ..sample
+                });
+            }
+            self.push(sample);
+        } else {
+            let missing = dt - 1;
+            let fill_count = missing.min((RING_CAPACITY - 1) as u64);
+            let start_ts = sample.timestamp_unix - fill_count;
+            for offset in 0..fill_count {
+                self.push(TelemetrySample {
+                    timestamp_unix: start_ts + offset,
+                    rx_bps: 0,
+                    tx_bps: 0,
+                    cpu_pct: 0.0,
+                    mem_pct: 0.0,
+                    mem_used_bytes: 0,
+                    mem_total_bytes: sample.mem_total_bytes,
+                });
+            }
+            self.push(sample);
         }
     }
 
@@ -285,7 +347,7 @@ impl TelemetryCollector {
             mem_used_bytes,
             mem_total_bytes,
         };
-        self.ring.push(sample);
+        self.ring.push_normalized(sample);
 
         self.last_rx_delta = rx_delta;
         self.last_tx_delta = tx_delta;
@@ -832,16 +894,21 @@ pub struct HistoryRecord {
 #[derive(Clone, Debug, Default)]
 pub struct PersistentHistory {
     records: BTreeMap<u64, HistoryRecord>,
-    line_count: usize,
 }
 
 impl PersistentHistory {
-    /// Loads existing JSONL delta records, merging them per `epoch_hour` and pruning > 45 days.
+    /// Loads existing JSONL delta records, rolls >48h hourly entries into daily totals,
+    /// and prunes records older than 45 days.
     pub fn load_from_path(path: &Path) -> Self {
+        Self::load_from_path_at(path, current_unix_secs(), local_utc_offset_secs())
+    }
+
+    fn load_from_path_at(path: &Path, now_unix: u64, offset_secs: i64) -> Self {
         let mut history = Self::default();
         let Ok(file) = File::open(path) else {
             return history;
         };
+        let mut raw_lines = 0_usize;
         let reader = BufReader::new(file);
         for line in reader.lines().map_while(Result::ok) {
             let trimmed = line.trim();
@@ -849,12 +916,12 @@ impl PersistentHistory {
                 continue;
             }
             if let Ok(rec) = serde_json::from_str::<HistoryRecord>(trimmed) {
-                history.line_count += 1;
+                raw_lines += 1;
                 history.merge_record(rec);
             }
         }
-        history.prune_older_than_days(current_unix_secs(), 45);
-        if history.line_count > 1200 {
+        let rolled = history.rollup_and_prune_with_offset(now_unix, offset_secs);
+        if rolled || raw_lines > history.records.len() {
             let _ = history.rewrite_compacted(path);
         }
         history
@@ -874,7 +941,7 @@ impl PersistentHistory {
         entry.max_tx_bps = entry.max_tx_bps.max(rec.max_tx_bps);
     }
 
-    /// Merges a delta chunk in memory and appends one compact JSONL line to disk.
+    /// Merges a delta chunk in memory, appends to disk, and rolls/prunes on maintenance cadence.
     pub fn record_and_append(
         &mut self,
         path: &Path,
@@ -895,24 +962,67 @@ impl PersistentHistory {
             max_tx_bps,
         };
         self.merge_record(delta);
-        self.prune_older_than_days(unix_secs, 45);
+        let rolled = self.rollup_and_prune_with_offset(unix_secs, local_utc_offset_secs());
+
+        if rolled {
+            let _ = self.rewrite_compacted(path);
+            return;
+        }
 
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
             if let Ok(line) = serde_json::to_string(&delta) {
-                if writeln!(file, "{line}").is_ok() {
-                    self.line_count += 1;
-                }
+                let _ = writeln!(file, "{line}");
             }
-        }
-        if self.line_count > 1500 {
-            let _ = self.rewrite_compacted(path);
         }
     }
 
-    /// Compacts merged hourly records into a clean single-record-per-hour file.
+    /// Merges hourly records older than 48h into one daily record and prunes > 45 days.
+    /// Returns `true` if any record was merged or pruned.
+    pub fn rollup_and_prune_with_offset(&mut self, now_unix: u64, offset_secs: i64) -> bool {
+        let prune_cutoff_hour = now_unix.saturating_sub(45 * 86_400) / 3600;
+        let rollup_cutoff_hour = now_unix.saturating_sub(48 * 3600) / 3600;
+
+        let mut merged: BTreeMap<u64, HistoryRecord> = BTreeMap::new();
+        let mut changed = false;
+
+        for (&epoch_hour, &rec) in &self.records {
+            if epoch_hour < prune_cutoff_hour {
+                changed = true;
+                continue;
+            }
+            let target_hour = if epoch_hour < rollup_cutoff_hour {
+                let canonical = canonical_day_epoch_hour(epoch_hour, offset_secs);
+                if canonical != epoch_hour || merged.contains_key(&canonical) {
+                    changed = true;
+                }
+                canonical
+            } else {
+                epoch_hour
+            };
+
+            let entry = merged.entry(target_hour).or_insert(HistoryRecord {
+                epoch_hour: target_hour,
+                rx_bytes: 0,
+                tx_bytes: 0,
+                max_rx_bps: 0,
+                max_tx_bps: 0,
+            });
+            entry.rx_bytes = entry.rx_bytes.saturating_add(rec.rx_bytes);
+            entry.tx_bytes = entry.tx_bytes.saturating_add(rec.tx_bytes);
+            entry.max_rx_bps = entry.max_rx_bps.max(rec.max_rx_bps);
+            entry.max_tx_bps = entry.max_tx_bps.max(rec.max_tx_bps);
+        }
+
+        if changed {
+            self.records = merged;
+        }
+        changed
+    }
+
+    /// Compacts merged records into a clean single-record-per-key file.
     pub fn rewrite_compacted(&mut self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -929,10 +1039,10 @@ impl PersistentHistory {
             writer.flush()?;
         }
         fs::rename(&tmp_path, path)?;
-        self.line_count = self.records.len();
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn prune_older_than_days(&mut self, now_unix: u64, keep_days: u64) {
         let cutoff_hour = now_unix.saturating_sub(keep_days * 86_400) / 3600;
         self.records.retain(|&hour, _| hour >= cutoff_hour);
@@ -959,6 +1069,13 @@ impl PersistentHistory {
         }
         (rx, tx)
     }
+}
+
+/// Returns the canonical `epoch_hour` (`~01:00 AM` local) representing an `epoch_hour`'s local day.
+pub fn canonical_day_epoch_hour(epoch_hour: u64, offset_secs: i64) -> u64 {
+    let rec_mid_utc = (epoch_hour as i64) * 3600 + 1800;
+    let rec_day = (rec_mid_utc + offset_secs).div_euclid(86_400);
+    ((rec_day * 86_400 + 7200 - offset_secs).div_euclid(3600)).max(0) as u64
 }
 
 /// Deterministic hourly aggregation for Today (`00`..`23` in local time).
@@ -1232,6 +1349,93 @@ mod tests {
         let thirty = aggregate_last_n_days_with_offset(&reloaded.records, base_unix, 30, 0);
         assert_eq!(thirty.len(), 30);
         assert_eq!(thirty[29].rx_bytes, 3000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ring_buffer_normalized_handles_500ms_2000ms_and_sleep_gaps() {
+        // 500ms polling (2 polls per second) stays 1 slot per second.
+        let mut ring_500 = SampleRingBuffer::new();
+        for i in 0..10_u64 {
+            let ts = 1000 + (i / 2);
+            ring_500.push_normalized(TelemetrySample {
+                timestamp_unix: ts,
+                rx_bps: if i % 2 == 0 { 100 } else { 200 },
+                tx_bps: 50,
+                cpu_pct: 20.0,
+                mem_pct: 40.0,
+                mem_used_bytes: 100,
+                mem_total_bytes: 200,
+            });
+        }
+        assert_eq!(ring_500.len(), 5);
+        assert_eq!(ring_500.latest().unwrap().rx_bps, 150);
+
+        // 2000ms polling spans intermediate seconds so 3600 slots = true 1 hour.
+        let mut ring_2000 = SampleRingBuffer::new();
+        ring_2000.push_normalized(TelemetrySample {
+            timestamp_unix: 100,
+            rx_bps: 1000,
+            ..TelemetrySample::default()
+        });
+        ring_2000.push_normalized(TelemetrySample {
+            timestamp_unix: 102,
+            rx_bps: 2000,
+            ..TelemetrySample::default()
+        });
+        assert_eq!(ring_2000.len(), 3);
+        let recent = ring_2000.copy_recent(3);
+        assert_eq!(recent[1].timestamp_unix, 101);
+        assert_eq!(recent[1].rx_bps, 2000);
+
+        // Sleep/delay gap (>4s) records zero-rate gap slots instead of stretching values.
+        ring_2000.push_normalized(TelemetrySample {
+            timestamp_unix: 120,
+            rx_bps: 0,
+            cpu_pct: 15.0,
+            ..TelemetrySample::default()
+        });
+        let after_sleep = ring_2000.copy_recent(30);
+        assert_eq!(after_sleep.len(), 21);
+        assert_eq!(after_sleep[10].rx_bps, 0);
+        assert_eq!(after_sleep[10].cpu_pct, 0.0);
+        assert_eq!(after_sleep.last().unwrap().timestamp_unix, 120);
+    }
+
+    #[test]
+    fn persistent_history_rolls_48h_to_daily_and_prunes_45_days() {
+        let dir = std::env::temp_dir().join(format!("netflash_rollup_test_{}", std::process::id()));
+        let path = dir.join("history.jsonl");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+
+        let now_unix = 2_000_000_000_u64;
+        let recent_h = now_unix / 3600 - 5;
+        let old_day_base_h = now_unix / 3600 - 72; // 3 days ago
+        let old_h1 = old_day_base_h;
+        let old_h2 = old_day_base_h + 1;
+        let expired_h = now_unix / 3600 - (46 * 24); // 46 days ago
+
+        // Write an old-format JSONL file with multiple hourly records across days.
+        let legacy_jsonl = format!(
+            "{{\"epoch_hour\":{recent_h},\"rx_bytes\":100,\"tx_bytes\":10,\"max_rx_bps\":20,\"max_tx_bps\":5}}\n\
+             {{\"epoch_hour\":{old_h1},\"rx_bytes\":500,\"tx_bytes\":50,\"max_rx_bps\":80,\"max_tx_bps\":9}}\n\
+             {{\"epoch_hour\":{old_h2},\"rx_bytes\":700,\"tx_bytes\":30,\"max_rx_bps\":40,\"max_tx_bps\":12}}\n\
+             {{\"epoch_hour\":{expired_h},\"rx_bytes\":9999,\"tx_bytes\":999,\"max_rx_bps\":999,\"max_tx_bps\":99}}\n"
+        );
+        fs::write(&path, legacy_jsonl).expect("write legacy jsonl");
+
+        let loaded = PersistentHistory::load_from_path_at(&path, now_unix, 0);
+        // Should contain 1 recent hourly record + 1 rolled-up daily record (expired pruned).
+        assert_eq!(loaded.records.len(), 2);
+        assert_eq!(loaded.records.get(&recent_h).unwrap().rx_bytes, 100);
+        let rolled_key = canonical_day_epoch_hour(old_h1, 0);
+        let rolled_rec = loaded.records.get(&rolled_key).unwrap();
+        assert_eq!(rolled_rec.rx_bytes, 1200);
+        assert_eq!(rolled_rec.tx_bytes, 80);
+        assert_eq!(rolled_rec.max_rx_bps, 80);
+        assert_eq!(rolled_rec.max_tx_bps, 12);
 
         let _ = fs::remove_dir_all(&dir);
     }

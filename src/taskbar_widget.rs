@@ -97,6 +97,7 @@ mod win_widget {
         pub open_dashboard: Box<dyn FnMut()>,
         pub poll_tray_events: Box<dyn FnMut()>,
         pub sync_config_to_menu: Box<dyn FnMut(&AppConfig)>,
+        pub on_taskbar_created: Box<dyn FnMut()>,
     }
 
     struct LayeredSurface {
@@ -1934,6 +1935,8 @@ mod win_widget {
         let data = unsafe { &mut *data_ptr };
 
         if msg == data.taskbar_created_msg && data.taskbar_created_msg != 0 {
+            (data.hooks.on_taskbar_created)();
+            data.dark_theme = is_taskbar_dark_theme();
             data.last_rect = (0, 0, 0, 0);
             data.last_paint_hash = 0;
             data.refresh_and_paint(hwnd, false);
@@ -2156,6 +2159,7 @@ mod win_widget {
         pub open_dashboard: Box<dyn FnMut()>,
         pub poll_tray_events: Box<dyn FnMut()>,
         pub sync_config_to_menu: Box<dyn FnMut(&AppConfig)>,
+        pub on_taskbar_created: Box<dyn FnMut()>,
     }
 
     pub fn enable_per_monitor_dpi_v2() {}

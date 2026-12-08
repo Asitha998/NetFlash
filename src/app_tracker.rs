@@ -3,18 +3,71 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use arrayvec::ArrayString;
 use serde::{Deserialize, Serialize};
 
 use crate::ipc::HistoryRange;
-use crate::telemetry::{current_unix_secs, local_utc_offset_secs};
+use crate::telemetry::{canonical_day_epoch_hour, current_unix_secs, local_utc_offset_secs};
 
 const MAX_PID_SLOTS: usize = 128;
 const MAX_ESTATS_SLOTS: usize = 256;
 const MAX_SANE_ESTATS_COUNTER: u64 = 1_u64 << 46; // 64 TiB ceiling for a single socket
 const MAX_SANE_SINGLE_TICK_DELTA: u64 = 10_u64 * 1024 * 1024 * 1024; // 10 GiB max single tick
-const MAX_SANE_HOURLY_APP_BYTES: u64 = 200_u64 * 1024 * 1024 * 1024; // 200 GiB/hr per app ceiling
+const MAX_SANE_APP_RECORD_BYTES: u64 = 4_u64 * 1024 * 1024 * 1024 * 1024; // 4 TiB ceiling (rejects u64::MAX sentinels while keeping daily rollups)
+
+/// Live accuracy mode of per-application network tracking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppTrackingMode {
+    #[default]
+    Estimate,
+    ExactActive,
+    ExactRequestedButNotElevated,
+}
+
+/// Checks (and caches) whether the current process is running with administrator elevation.
+pub fn is_process_elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(query_process_elevation_once)
+}
+
+#[cfg(windows)]
+fn query_process_elevation_once() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = core::ptr::null_mut();
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if opened == 0 || token.is_null() {
+        return false;
+    }
+
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut ret_len: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            core::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    };
+    unsafe {
+        CloseHandle(token);
+    }
+    ok != 0 && elevation.TokenIsElevated != 0
+}
+
+#[cfg(not(windows))]
+fn query_process_elevation_once() -> bool {
+    false
+}
 
 /// Per-application live and cumulative network usage entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +161,7 @@ pub struct AppNetworkTracker {
     toolhelp_tick: u32,
     apps: BTreeMap<String, AppAccum>,
     tick_id: u32,
+    is_elevated: bool,
     pub exact_counters: bool,
     estats_forbidden: bool,
 }
@@ -136,8 +190,20 @@ impl AppNetworkTracker {
             toolhelp_tick: 0,
             apps: BTreeMap::new(),
             tick_id: 0,
+            is_elevated: is_process_elevated(),
             exact_counters: false,
             estats_forbidden: false,
+        }
+    }
+
+    /// Reports the honest live tracking mode based on settings and cached admin elevation.
+    pub fn tracking_mode(&self, exact_requested: bool) -> AppTrackingMode {
+        if !exact_requested {
+            AppTrackingMode::Estimate
+        } else if !self.is_elevated || self.estats_forbidden {
+            AppTrackingMode::ExactRequestedButNotElevated
+        } else {
+            AppTrackingMode::ExactActive
         }
     }
 
@@ -154,6 +220,7 @@ impl AppNetworkTracker {
 
     /// Releases transient socket table buffers when per-app tracking is toggled off.
     pub fn clear_when_disabled(&mut self) {
+        self.exact_counters = false;
         if !self.scratch_buf.is_empty() || self.scratch_buf.capacity() > 0 {
             self.scratch_buf = Vec::new();
         }
@@ -176,9 +243,17 @@ impl AppNetworkTracker {
     }
 
     /// Polls active sockets and attributes NIC traffic across active processes.
-    pub fn poll(&mut self, nic_rx_delta: u64, nic_tx_delta: u64, elapsed_secs: f64) {
+    pub fn poll(
+        &mut self,
+        nic_rx_delta: u64,
+        nic_tx_delta: u64,
+        elapsed_secs: f64,
+        exact_requested: bool,
+    ) {
         self.tick_id = self.tick_id.wrapping_add(1).max(1);
         let tick = self.tick_id;
+        let use_estats = exact_requested && self.is_elevated && !self.estats_forbidden;
+        self.exact_counters = false;
 
         for slot in self.pid_slots.iter_mut() {
             slot.tcp_conns = 0;
@@ -189,7 +264,7 @@ impl AppNetworkTracker {
             slot.io_tx_delta = 0;
         }
 
-        self.collect_active_sockets(tick);
+        self.collect_active_sockets(tick, use_estats);
 
         let mut active_indices = [0_usize; MAX_PID_SLOTS];
         let mut active_count = 0_usize;
@@ -342,7 +417,6 @@ impl AppNetworkTracker {
             }
         }
         out.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)));
-        out.truncate(32);
         out
     }
 
@@ -533,7 +607,7 @@ impl AppNetworkTracker {
     }
 
     #[cfg(windows)]
-    fn collect_active_sockets(&mut self, tick: u32) {
+    fn collect_active_sockets(&mut self, tick: u32, use_estats: bool) {
         use windows_sys::Win32::Foundation::NO_ERROR;
         use windows_sys::Win32::NetworkManagement::IpHelper::{
             GetPerTcpConnectionEStats, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_LH,
@@ -573,7 +647,7 @@ impl AppNetworkTracker {
                         self.pid_slots[pid_idx].tcp_conns =
                             self.pid_slots[pid_idx].tcp_conns.saturating_add(1);
 
-                        if row.dwState == 5 && !self.estats_forbidden {
+                        if use_estats && row.dwState == 5 && !self.estats_forbidden {
                             let mut row_lh: MIB_TCPROW_LH = unsafe { core::mem::zeroed() };
                             unsafe {
                                 core::ptr::copy_nonoverlapping(
@@ -830,7 +904,7 @@ impl AppNetworkTracker {
     }
 
     #[cfg(not(windows))]
-    fn collect_active_sockets(&mut self, _tick: u32) {}
+    fn collect_active_sockets(&mut self, _tick: u32, _use_estats: bool) {}
 }
 
 impl Default for AppNetworkTracker {
@@ -1102,20 +1176,24 @@ pub struct AppHistoryRecord {
     pub tx_bytes: u64,
 }
 
-/// Persistent per-application hourly usage log stored in `%APPDATA%\NetFlash\app_history.jsonl`.
+/// Persistent per-application hourly/daily usage log stored in `%APPDATA%\NetFlash\app_history.jsonl`.
 #[derive(Clone, Debug, Default)]
 pub struct PersistentAppHistory {
     records: BTreeMap<(u64, String), (u64, u64)>,
-    line_count: usize,
 }
 
 impl PersistentAppHistory {
     pub fn load_from_path(path: &Path) -> Self {
+        Self::load_from_path_at(path, current_unix_secs(), local_utc_offset_secs())
+    }
+
+    fn load_from_path_at(path: &Path, now_unix: u64, offset_secs: i64) -> Self {
         let mut hist = Self::default();
         let Ok(file) = File::open(path) else {
             return hist;
         };
         let mut dropped_corrupt = false;
+        let mut raw_lines = 0_usize;
         let reader = BufReader::new(file);
         for line in reader.lines().map_while(Result::ok) {
             let trimmed = line.trim();
@@ -1127,21 +1205,21 @@ impl PersistentAppHistory {
                     dropped_corrupt = true;
                     continue;
                 }
-                hist.line_count += 1;
+                raw_lines += 1;
                 hist.merge_record(&rec);
             } else {
                 dropped_corrupt = true;
             }
         }
-        let max_merged = MAX_SANE_HOURLY_APP_BYTES.saturating_mul(2);
+        let max_merged = MAX_SANE_APP_RECORD_BYTES.saturating_mul(2);
         let before = hist.records.len();
         hist.records
             .retain(|_, (rx, tx)| *rx <= max_merged && *tx <= max_merged);
         if hist.records.len() != before {
             dropped_corrupt = true;
         }
-        hist.prune_older_than_days(current_unix_secs(), 45);
-        if dropped_corrupt || hist.line_count > 1800 {
+        let rolled = hist.rollup_and_prune_with_offset(now_unix, offset_secs);
+        if dropped_corrupt || rolled || raw_lines > hist.records.len() {
             let _ = hist.rewrite_compacted(path);
         }
         hist
@@ -1150,7 +1228,6 @@ impl PersistentAppHistory {
     /// Clears all persisted per-app history records and writes an empty file.
     pub fn clear_all(&mut self, path: &Path) -> std::io::Result<()> {
         self.records.clear();
-        self.line_count = 0;
         self.rewrite_compacted(path)
     }
 
@@ -1176,11 +1253,7 @@ impl PersistentAppHistory {
             return;
         }
         let epoch_hour = unix_secs / 3600;
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let mut file = OpenOptions::new().create(true).append(true).open(path).ok();
-
+        let mut appended = Vec::new();
         for (app, rx, tx) in deltas {
             if *rx == 0 && *tx == 0 {
                 continue;
@@ -1192,19 +1265,68 @@ impl PersistentAppHistory {
                 tx_bytes: *tx,
             };
             self.merge_record(&rec);
-            if let Some(ref mut f) = file {
+            appended.push(rec);
+        }
+        if appended.is_empty() {
+            return;
+        }
+
+        let rolled = self.rollup_and_prune_with_offset(unix_secs, local_utc_offset_secs());
+        if rolled {
+            let _ = self.rewrite_compacted(path);
+            return;
+        }
+
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            for rec in appended {
                 if let Ok(line) = serde_json::to_string(&rec) {
-                    if writeln!(f, "{line}").is_ok() {
-                        self.line_count += 1;
-                    }
+                    let _ = writeln!(file, "{line}");
                 }
             }
         }
+    }
 
-        self.prune_older_than_days(unix_secs, 45);
-        if self.line_count > 2200 {
-            let _ = self.rewrite_compacted(path);
+    /// Merges hourly per-app records older than 48h into one record per local day per app
+    /// and prunes records older than 45 days. Returns `true` if records changed.
+    pub fn rollup_and_prune_with_offset(&mut self, now_unix: u64, offset_secs: i64) -> bool {
+        let prune_cutoff_hour = now_unix.saturating_sub(45 * 86_400) / 3600;
+        let rollup_cutoff_hour = now_unix.saturating_sub(48 * 3600) / 3600;
+
+        let mut merged: BTreeMap<(u64, String), (u64, u64)> = BTreeMap::new();
+        let mut changed = false;
+
+        for ((epoch_hour, app), &(rx, tx)) in &self.records {
+            if *epoch_hour < prune_cutoff_hour {
+                changed = true;
+                continue;
+            }
+            let target_hour = if *epoch_hour < rollup_cutoff_hour {
+                let canonical = canonical_day_epoch_hour(*epoch_hour, offset_secs);
+                if canonical != *epoch_hour {
+                    changed = true;
+                }
+                canonical
+            } else {
+                *epoch_hour
+            };
+
+            let key = (target_hour, app.clone());
+            if let Some(entry) = merged.get_mut(&key) {
+                entry.0 = entry.0.saturating_add(rx);
+                entry.1 = entry.1.saturating_add(tx);
+                changed = true;
+            } else {
+                merged.insert(key, (rx, tx));
+            }
         }
+
+        if changed {
+            self.records = merged;
+        }
+        changed
     }
 
     pub fn rewrite_compacted(&mut self, path: &Path) -> std::io::Result<()> {
@@ -1229,10 +1351,10 @@ impl PersistentAppHistory {
             writer.flush()?;
         }
         fs::rename(&tmp_path, path)?;
-        self.line_count = self.records.len();
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn prune_older_than_days(&mut self, now_unix: u64, keep_days: u64) {
         let cutoff_hour = now_unix.saturating_sub(keep_days * 86_400) / 3600;
         self.records.retain(|(hour, _), _| *hour >= cutoff_hour);
@@ -1257,7 +1379,7 @@ impl PersistentAppHistory {
 
 #[inline]
 fn is_sane_app_record(rec: &AppHistoryRecord) -> bool {
-    if rec.rx_bytes > MAX_SANE_HOURLY_APP_BYTES || rec.tx_bytes > MAX_SANE_HOURLY_APP_BYTES {
+    if rec.rx_bytes > MAX_SANE_APP_RECORD_BYTES || rec.tx_bytes > MAX_SANE_APP_RECORD_BYTES {
         return false;
     }
     if rec.app.starts_with("pid-") && rec.rx_bytes.saturating_add(rec.tx_bytes) > (10_u64 << 30) {
@@ -1280,7 +1402,7 @@ pub fn aggregate_app_history_with_offset(
                 .cmp(&(a.total_rx_bytes + a.total_tx_bytes))
                 .then((b.rx_bps + b.tx_bps).cmp(&(a.rx_bps + a.tx_bps)))
         });
-        out.truncate(25);
+        out.truncate(64);
         return out;
     }
 
@@ -1335,7 +1457,7 @@ pub fn aggregate_app_history_with_offset(
             .then((b.rx_bps + b.tx_bps).cmp(&(a.rx_bps + a.tx_bps)))
             .then(a.name.cmp(&b.name))
     });
-    out.truncate(25);
+    out.truncate(64);
     out
 }
 
@@ -1444,6 +1566,90 @@ mod tests {
 
         healed.clear_all(&path).expect("clear history");
         assert!(healed.records.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracking_mode_respects_toggle_and_elevation() {
+        let mut tracker = AppNetworkTracker::new();
+        tracker.is_elevated = false;
+        tracker.estats_forbidden = false;
+        assert_eq!(tracker.tracking_mode(false), AppTrackingMode::Estimate);
+        assert_eq!(
+            tracker.tracking_mode(true),
+            AppTrackingMode::ExactRequestedButNotElevated
+        );
+
+        tracker.is_elevated = true;
+        assert_eq!(tracker.tracking_mode(false), AppTrackingMode::Estimate);
+        assert_eq!(tracker.tracking_mode(true), AppTrackingMode::ExactActive);
+
+        tracker.estats_forbidden = true;
+        assert_eq!(
+            tracker.tracking_mode(true),
+            AppTrackingMode::ExactRequestedButNotElevated
+        );
+    }
+
+    #[test]
+    fn app_history_rolls_48h_to_daily_prunes_45_days_and_preserves_25_plus_apps() {
+        let dir = std::env::temp_dir().join(format!("netflash_app_rollup_test_{}", std::process::id()));
+        let path = dir.join("app_history.jsonl");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+
+        let now_unix = 2_000_000_000_u64;
+        let cur_h = now_unix / 3600;
+        let old_5d_h = cur_h - 5 * 24;
+        let old_20d_h = cur_h - 20 * 24;
+        let expired_h = cur_h - 46 * 24;
+
+        let mut raw_jsonl = String::new();
+        for idx in 1..=28_u64 {
+            let app = format!("app{idx:02}.exe");
+            raw_jsonl.push_str(&format!(
+                "{{\"epoch_hour\":{old_5d_h},\"app\":\"{app}\",\"rx_bytes\":{},\"tx_bytes\":100}}\n",
+                idx * 1000
+            ));
+            raw_jsonl.push_str(&format!(
+                "{{\"epoch_hour\":{},\"app\":\"{app}\",\"rx_bytes\":500,\"tx_bytes\":50}}\n",
+                old_5d_h + 1
+            ));
+            raw_jsonl.push_str(&format!(
+                "{{\"epoch_hour\":{old_20d_h},\"app\":\"{app}\",\"rx_bytes\":200,\"tx_bytes\":20}}\n"
+            ));
+        }
+        raw_jsonl.push_str(&format!(
+            "{{\"epoch_hour\":{expired_h},\"app\":\"old.exe\",\"rx_bytes\":9999,\"tx_bytes\":999}}\n"
+        ));
+        fs::write(&path, raw_jsonl).expect("write old format jsonl");
+
+        let loaded = PersistentAppHistory::load_from_path_at(&path, now_unix, 0);
+        // Expired app (>45d) must be pruned, and all 28 apps across 5d & 20d retained (28 * 2 = 56 rolled keys).
+        assert_eq!(loaded.records.len(), 56);
+
+        let seven_days = aggregate_app_history_with_offset(
+            &loaded.records,
+            HistoryRange::Last7Days,
+            &[],
+            now_unix,
+            0,
+        );
+        assert_eq!(seven_days.len(), 28);
+        assert_eq!(seven_days[0].name, "app28.exe");
+        assert_eq!(seven_days[0].total_rx_bytes, 28_500);
+        assert_eq!(seven_days[0].total_tx_bytes, 150);
+
+        let thirty_days = aggregate_app_history_with_offset(
+            &loaded.records,
+            HistoryRange::Last30Days,
+            &[],
+            now_unix,
+            0,
+        );
+        assert_eq!(thirty_days.len(), 28);
+        assert_eq!(thirty_days[0].total_rx_bytes, 28_700);
 
         let _ = fs::remove_dir_all(&dir);
     }
