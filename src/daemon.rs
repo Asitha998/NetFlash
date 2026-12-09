@@ -86,6 +86,7 @@ struct TrayMenuHandles {
     show_widget_item: CheckMenuItem,
     show_cpu_item: CheckMenuItem,
     show_ram_item: CheckMenuItem,
+    show_gpu_item: CheckMenuItem,
     show_flyout_item: CheckMenuItem,
     startup_item: CheckMenuItem,
     remove_item: MenuItem,
@@ -139,7 +140,10 @@ pub fn run_daemon() {
     let (today_base_rx, today_base_tx) = history.today_totals(current_unix_secs());
 
     let mut collector = TelemetryCollector::new();
-    let initial_sample = collector.poll(initial_config.selected_adapter.as_deref());
+    let initial_sample = collector.poll(
+        initial_config.selected_adapter.as_deref(),
+        initial_config.show_gpu,
+    );
 
     let mut app_tracker = AppNetworkTracker::new();
     let mut flyout_apps = [FlyoutAppSlot::default(); 4];
@@ -254,6 +258,10 @@ pub fn run_daemon() {
                     update_daemon_flag(&shared_for_menu, &hwnd_slot_tray, |cfg| {
                         cfg.show_ram = !cfg.show_ram;
                     });
+                } else if id == handles.show_gpu_item.id() {
+                    update_daemon_flag(&shared_for_menu, &hwnd_slot_tray, |cfg| {
+                        cfg.show_gpu = !cfg.show_gpu;
+                    });
                 } else if id == handles.show_flyout_item.id() {
                     update_daemon_flag(&shared_for_menu, &hwnd_slot_tray, |cfg| {
                         cfg.show_hover_flyout = !cfg.show_hover_flyout;
@@ -279,6 +287,7 @@ pub fn run_daemon() {
             handles.show_widget_item.set_checked(cfg.show_taskbar_widget);
             handles.show_cpu_item.set_checked(cfg.show_cpu);
             handles.show_ram_item.set_checked(cfg.show_ram);
+            handles.show_gpu_item.set_checked(cfg.show_gpu);
             handles.show_flyout_item.set_checked(cfg.show_hover_flyout);
             handles.startup_item.set_checked(cfg.launch_at_startup);
         }),
@@ -325,7 +334,8 @@ pub fn run_daemon() {
                 let mut guard = shared_poll.lock().unwrap_or_else(|e| e.into_inner());
                 let adapter_filter = guard.config.selected_adapter.clone();
                 let track_apps = guard.config.track_app_usage;
-                let sample = guard.collector.poll(adapter_filter.as_deref());
+                let poll_gpu = guard.config.show_gpu;
+                let sample = guard.collector.poll(adapter_filter.as_deref(), poll_gpu);
                 guard.latest_sample = sample;
 
                 let rx_d = guard.collector.last_rx_delta;
@@ -600,6 +610,7 @@ fn create_tray_menu(cfg: &AppConfig) -> (Menu, TrayMenuHandles) {
     );
     let show_cpu_item = CheckMenuItem::new("Show CPU in Taskbar", true, cfg.show_cpu, None);
     let show_ram_item = CheckMenuItem::new("Show RAM in Taskbar", true, cfg.show_ram, None);
+    let show_gpu_item = CheckMenuItem::new("Show GPU in Taskbar", true, cfg.show_gpu, None);
     let show_flyout_item = CheckMenuItem::new(
         "Show Taskbar Hover Summary",
         true,
@@ -623,6 +634,7 @@ fn create_tray_menu(cfg: &AppConfig) -> (Menu, TrayMenuHandles) {
         &show_widget_item,
         &show_cpu_item,
         &show_ram_item,
+        &show_gpu_item,
         &show_flyout_item,
         &sep2,
         &startup_item,
@@ -636,6 +648,7 @@ fn create_tray_menu(cfg: &AppConfig) -> (Menu, TrayMenuHandles) {
         show_widget_item,
         show_cpu_item,
         show_ram_item,
+        show_gpu_item,
         show_flyout_item,
         startup_item,
         remove_item,

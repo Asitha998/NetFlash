@@ -78,7 +78,7 @@ impl NetFlashDashboard {
         let (live, connected) = match ipc::send_request(&IpcRequest::GetLiveSnapshot) {
             Ok(IpcResponse::Live(snapshot)) => (snapshot, true),
             _ => {
-                let sample = fallback.poll(initial_cfg.selected_adapter.as_deref());
+                let sample = fallback.poll(initial_cfg.selected_adapter.as_deref(), initial_cfg.show_gpu);
                 let hist = PersistentHistory::load_from_path(&config::history_path());
                 let (today_rx, today_tx) = hist.today_totals(current_unix_secs());
                 let snap = LiveSnapshot {
@@ -317,12 +317,13 @@ impl NetFlashDashboard {
         let fallback_bg = Arc::clone(&self.fallback_collector);
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok((delay_ms, tab, range, cfg_adapter)) = this.update(cx, |view, _| {
+                let Ok((delay_ms, tab, range, cfg_adapter, cfg_show_gpu)) = this.update(cx, |view, _| {
                     (
                         view.config.poll_interval_ms.clamp(500, 2000),
                         view.active_tab,
                         view.history_range,
                         view.config.selected_adapter.clone(),
+                        view.config.show_gpu,
                     )
                 }) else {
                     break;
@@ -341,7 +342,7 @@ impl NetFlashDashboard {
                             _ => {
                                 let mut guard =
                                     fallback_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                let sample = guard.poll(cfg_adapter.as_deref());
+                                let sample = guard.poll(cfg_adapter.as_deref(), cfg_show_gpu);
                                 let cfg = AppConfig::load();
                                 let hist =
                                     PersistentHistory::load_from_path(&config::history_path());

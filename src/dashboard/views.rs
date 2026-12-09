@@ -304,6 +304,7 @@ impl NetFlashDashboard {
             let unit = self.config.rate_unit;
             let cpu_hex = theme::usage_hex(sample.cpu_pct, theme::ACCENT_CYAN);
             let mem_hex = theme::usage_hex(sample.mem_pct, theme::ACCENT_VIOLET);
+            let gpu_hex = theme::usage_hex(sample.gpu_pct, theme::ACCENT_PINK);
             right = right
                 .child(vital_chip(
                     theme::ACCENT_AMBER,
@@ -324,7 +325,10 @@ impl NetFlashDashboard {
                     mem_hex,
                     "RAM",
                     format!("{:.1}%", sample.mem_pct),
-                ));
+                ))
+                .children(self.config.show_gpu.then(|| {
+                    vital_chip(gpu_hex, "GPU", format!("{:.1}%", sample.gpu_pct))
+                }));
         }
 
         div()
@@ -1246,6 +1250,20 @@ impl NetFlashDashboard {
                 )
                 .into_any_element(),
                 grouped_toggle_row(
+                    "set-show-gpu",
+                    true,
+                    "Show GPU % in Taskbar",
+                    "Append graphics utilization beside network speed",
+                    cfg.show_gpu,
+                    cx,
+                    |this, cx| {
+                        let mut next = this.config.clone();
+                        next.show_gpu = !next.show_gpu;
+                        this.apply_config_change(next, cx);
+                    },
+                )
+                .into_any_element(),
+                grouped_toggle_row(
                     "set-hover-flyout",
                     true,
                     "Show Taskbar Hover Flyout",
@@ -1748,9 +1766,9 @@ impl NetFlashDashboard {
         let section_links: [(&'static str, &'static str, f32); 6] = [
             ("idx-appearance", "Appearance", 0.0),
             ("idx-taskbar", "Taskbar widget", 260.0),
-            ("idx-telemetry", "Telemetry", 1120.0),
-            ("idx-startup", "Startup", 1560.0),
-            ("idx-updates", "Updates & Versions", 1720.0),
+            ("idx-telemetry", "Telemetry", 1180.0),
+            ("idx-startup", "Startup", 1620.0),
+            ("idx-updates", "Updates & Versions", 1780.0),
             ("idx-remove", "Remove NetFlash", f32::MAX),
         ];
 
@@ -2400,10 +2418,11 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
         TaskbarFontWeight::Bold => FontWeight::BOLD,
     };
 
-    let (bg_hex, border_hex, up_col, down_col, cpu_col, ram_col) = match cfg.color_style {
+    let (bg_hex, border_hex, up_col, down_col, cpu_col, ram_col, gpu_col) = match cfg.color_style {
         WidgetColorStyle::CleanMonochrome => (
             0x16191f,
             0x444c5c,
+            0xf1f5f9,
             0xf1f5f9,
             0xf1f5f9,
             0xf1f5f9,
@@ -2424,6 +2443,11 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
             } else {
                 0xc4b5fd
             },
+            if sample.gpu_pct >= 88.0 {
+                0xf87171
+            } else {
+                0xf472b6
+            },
         ),
         WidgetColorStyle::OledBlack => (
             0x000000,
@@ -2432,6 +2456,7 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
             0x34d399,
             0x38bdf8,
             0xc084fc,
+            0xf472b6,
         ),
         WidgetColorStyle::OceanBreeze => (
             0x091b29,
@@ -2440,6 +2465,7 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
             0x34d399,
             0x67e8f9,
             0xa5f3fc,
+            0x5eead4,
         ),
         WidgetColorStyle::FrostedLight => (
             0xf7fafe,
@@ -2448,6 +2474,7 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
             0x059669,
             0x0284c7,
             0x7c3aed,
+            0xdb2777,
         ),
     };
 
@@ -2535,6 +2562,28 @@ fn render_taskbar_pill_preview(cfg: &AppConfig, sample: &TelemetrySample) -> imp
                 .child(div().text_color(theme::color(ram_col)).child(ram_val)),
         };
         pill = pill.child(ram_seg);
+    }
+
+    if cfg.show_gpu {
+        if cfg.show_network || cfg.show_cpu || cfg.show_ram {
+            pill = pill.child(div().w(px(1.0)).h_5().bg(theme::color(theme::BORDER_HIGHLIGHT)));
+        }
+        let gpu_val = format!("{:.0}%", sample.gpu_pct.clamp(0.0, 100.0));
+        let gpu_seg = match cfg.layout {
+            WidgetLayout::CompactTwoLine => div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(div().text_color(theme::color(theme::TEXT_SECONDARY)).child("GPU"))
+                .child(div().text_color(theme::color(gpu_col)).child(gpu_val)),
+            WidgetLayout::SingleLine => div()
+                .flex()
+                .flex_row()
+                .gap_1()
+                .child(div().text_color(theme::color(theme::TEXT_SECONDARY)).child("GPU"))
+                .child(div().text_color(theme::color(gpu_col)).child(gpu_val)),
+        };
+        pill = pill.child(gpu_seg);
     }
 
     div()

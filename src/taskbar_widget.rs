@@ -807,7 +807,7 @@ mod win_widget {
                 }
             }
 
-            let scale_w = mul_div(328, dpi as i32, 96);
+            let scale_w = mul_div(if snap.config.show_gpu { 344 } else { 328 }, dpi as i32, 96);
             let pad = mul_div(14, dpi as i32, 96);
             let line_h = mul_div(18, dpi as i32, 96);
             let row_gap = mul_div(6, dpi as i32, 96);
@@ -907,18 +907,30 @@ mod win_widget {
                 cur_y += mul_div(10, dpi as i32, 96);
             }
 
-            // Vitals strip: CPU & RAM
+            // Vitals strip: CPU, RAM & optional GPU
             let mem_used_s = format_bytes_stack(snap.sample.mem_used_bytes);
             let mem_tot_s = format_bytes_stack(snap.sample.mem_total_bytes);
-            let mut vitals = ArrayString::<80>::new();
-            let _ = write!(
-                vitals,
-                "CPU {:.0}%   \u{2022}   RAM {:.0}% ({} / {})",
-                snap.sample.cpu_pct.clamp(0.0, 100.0),
-                snap.sample.mem_pct.clamp(0.0, 100.0),
-                mem_used_s.as_str(),
-                mem_tot_s.as_str()
-            );
+            let mut vitals = ArrayString::<96>::new();
+            if snap.config.show_gpu {
+                let _ = write!(
+                    vitals,
+                    "CPU {:.0}%  \u{2022}  RAM {:.0}% ({}/{})  \u{2022}  GPU {:.0}%",
+                    snap.sample.cpu_pct.clamp(0.0, 100.0),
+                    snap.sample.mem_pct.clamp(0.0, 100.0),
+                    mem_used_s.as_str(),
+                    mem_tot_s.as_str(),
+                    snap.sample.gpu_pct.clamp(0.0, 100.0),
+                );
+            } else {
+                let _ = write!(
+                    vitals,
+                    "CPU {:.0}%   \u{2022}   RAM {:.0}% ({} / {})",
+                    snap.sample.cpu_pct.clamp(0.0, 100.0),
+                    snap.sample.mem_pct.clamp(0.0, 100.0),
+                    mem_used_s.as_str(),
+                    mem_tot_s.as_str()
+                );
+            }
             let vlen = encode_stack_str(&mut wbuf, vitals.as_str());
             self.surface
                 .draw_text_run(pad, cur_y, &wbuf[..vlen], false, muted_rgb);
@@ -1138,6 +1150,8 @@ mod win_widget {
             let _ = write!(cpu_label, "{:.0}%", sample.cpu_pct.clamp(0.0, 100.0));
             let mut ram_label = ArrayString::<16>::new();
             let _ = write!(ram_label, "{:.0}%", sample.mem_pct.clamp(0.0, 100.0));
+            let mut gpu_label = ArrayString::<16>::new();
+            let _ = write!(gpu_label, "{:.0}%", sample.gpu_pct.clamp(0.0, 100.0));
 
             let mut down_arrow_w = [0_u16; 4];
             let down_arrow_len = encode_stack_str(&mut down_arrow_w, "\u{2193} ");
@@ -1176,6 +1190,13 @@ mod win_widget {
             let ram_prefix_len = encode_stack_str(&mut ram_prefix_wbuf, "RAM ");
             let mut ram_val_wbuf = [0_u16; 16];
             let ram_val_len = encode_stack_str(&mut ram_val_wbuf, ram_label.as_str());
+
+            let mut gpu_title_wbuf = [0_u16; 8];
+            let gpu_title_len = encode_stack_str(&mut gpu_title_wbuf, "GPU");
+            let mut gpu_prefix_wbuf = [0_u16; 8];
+            let gpu_prefix_len = encode_stack_str(&mut gpu_prefix_wbuf, "GPU ");
+            let mut gpu_val_wbuf = [0_u16; 16];
+            let gpu_val_len = encode_stack_str(&mut gpu_val_wbuf, gpu_label.as_str());
 
             let mut pct_ref_wbuf = [0_u16; 8];
             let pct_ref_len = encode_stack_str(&mut pct_ref_wbuf, "100%");
@@ -1243,6 +1264,25 @@ mod win_widget {
                 0
             };
 
+            let gpu_w = if cfg.show_gpu {
+                match cfg.layout {
+                    WidgetLayout::CompactTwoLine => {
+                        let (t_w, _) = self.surface.measure_utf16(&gpu_title_wbuf[..gpu_title_len], false);
+                        let (v_w, _) = self.surface.measure_utf16(&gpu_val_wbuf[..gpu_val_len], true);
+                        let (r_w, _) = self.surface.measure_utf16(&pct_ref_wbuf[..pct_ref_len], true);
+                        t_w.max(v_w).max(r_w)
+                    }
+                    WidgetLayout::SingleLine => {
+                        let (pw, _) = self.surface.measure_utf16(&gpu_prefix_wbuf[..gpu_prefix_len], false);
+                        let (vw, _) = self.surface.measure_utf16(&gpu_val_wbuf[..gpu_val_len], true);
+                        let (rw, _) = self.surface.measure_utf16(&single_cpu_ref_wbuf[..single_cpu_ref_len], true);
+                        (pw + vw).max(rw)
+                    }
+                }
+            } else {
+                0
+            };
+
             let mut total_w = pad_x * 2;
             let mut active_segments = 0;
             if cfg.show_network {
@@ -1261,6 +1301,13 @@ mod win_widget {
                     total_w += seg_gap * 2 + 1;
                 }
                 total_w += ram_w;
+                active_segments += 1;
+            }
+            if cfg.show_gpu {
+                if active_segments > 0 {
+                    total_w += seg_gap * 2 + 1;
+                }
+                total_w += gpu_w;
             }
 
             let tb_height = taskbar_height(taskbar_hwnd);
@@ -1290,6 +1337,7 @@ mod win_widget {
                 tx_rate.as_str(),
                 cpu_label.as_str(),
                 ram_label.as_str(),
+                gpu_label.as_str(),
             );
 
             if self.is_visible && paint_hash == self.last_paint_hash {
@@ -1316,12 +1364,12 @@ mod win_widget {
                 return;
             }
 
-            let mut seps = [0_i32; 2];
+            let mut seps = [0_i32; 3];
             let mut sep_count = 0_usize;
             let mut cur_x = pad_x;
             if cfg.show_network {
                 cur_x += net_w;
-                if cfg.show_cpu || cfg.show_ram {
+                if cfg.show_cpu || cfg.show_ram || cfg.show_gpu {
                     seps[sep_count] = cur_x + seg_gap;
                     sep_count += 1;
                     cur_x += seg_gap * 2 + 1;
@@ -1329,7 +1377,15 @@ mod win_widget {
             }
             if cfg.show_cpu {
                 cur_x += cpu_w;
-                if cfg.show_ram {
+                if cfg.show_ram || cfg.show_gpu {
+                    seps[sep_count] = cur_x + seg_gap;
+                    sep_count += 1;
+                    cur_x += seg_gap * 2 + 1;
+                }
+            }
+            if cfg.show_ram {
+                cur_x += ram_w;
+                if cfg.show_gpu {
                     seps[sep_count] = cur_x + seg_gap;
                     sep_count += 1;
                 }
@@ -1344,13 +1400,22 @@ mod win_widget {
                 6.0,
             );
 
-            let (rx_arrow_rgb, rx_val_rgb, tx_arrow_rgb, tx_val_rgb, label_rgb, cpu_rgb, ram_rgb) =
-                palette_colors(
-                    self.dark_theme,
-                    cfg.color_style,
-                    sample.cpu_pct,
-                    sample.mem_pct,
-                );
+            let (
+                rx_arrow_rgb,
+                rx_val_rgb,
+                tx_arrow_rgb,
+                tx_val_rgb,
+                label_rgb,
+                cpu_rgb,
+                ram_rgb,
+                gpu_rgb,
+            ) = palette_colors(
+                self.dark_theme,
+                cfg.color_style,
+                sample.cpu_pct,
+                sample.mem_pct,
+                sample.gpu_pct,
+            );
 
             let mut draw_x = pad_x;
             match cfg.layout {
@@ -1458,6 +1523,23 @@ mod win_widget {
                             true,
                             ram_rgb,
                         );
+                        draw_x += ram_w + seg_gap * 2 + 1;
+                    }
+                    if cfg.show_gpu {
+                        self.surface.draw_text_run(
+                            draw_x,
+                            y_top,
+                            &gpu_title_wbuf[..gpu_title_len],
+                            false,
+                            label_rgb,
+                        );
+                        self.surface.draw_text_run(
+                            draw_x,
+                            y_bot,
+                            &gpu_val_wbuf[..gpu_val_len],
+                            true,
+                            gpu_rgb,
+                        );
                     }
                 }
                 WidgetLayout::SingleLine => {
@@ -1560,6 +1642,23 @@ mod win_widget {
                             &ram_val_wbuf[..ram_val_len],
                             true,
                             ram_rgb,
+                        );
+                        draw_x += ram_w + seg_gap * 2 + 1;
+                    }
+                    if cfg.show_gpu {
+                        let pw = self.surface.draw_text_run(
+                            draw_x,
+                            y_mid,
+                            &gpu_prefix_wbuf[..gpu_prefix_len],
+                            false,
+                            label_rgb,
+                        );
+                        self.surface.draw_text_run(
+                            draw_x + pw,
+                            y_mid,
+                            &gpu_val_wbuf[..gpu_val_len],
+                            true,
+                            gpu_rgb,
                         );
                     }
                 }
@@ -1681,6 +1780,7 @@ mod win_widget {
         tx: &str,
         cpu: &str,
         ram: &str,
+        gpu: &str,
     ) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |bytes: &[u8]| {
@@ -1698,6 +1798,7 @@ mod win_widget {
             cfg.show_network as u8,
             cfg.show_cpu as u8,
             cfg.show_ram as u8,
+            cfg.show_gpu as u8,
             cfg.layout as u8,
             cfg.color_style as u8,
             cfg.speed_order as u8,
@@ -1714,6 +1815,8 @@ mod win_widget {
         mix(cpu.as_bytes());
         mix(&[0xff]);
         mix(ram.as_bytes());
+        mix(&[0xff]);
+        mix(gpu.as_bytes());
         h
     }
 
@@ -1723,7 +1826,9 @@ mod win_widget {
         style: WidgetColorStyle,
         cpu_pct: f32,
         mem_pct: f32,
+        gpu_pct: f32,
     ) -> (
+        (u8, u8, u8),
         (u8, u8, u8),
         (u8, u8, u8),
         (u8, u8, u8),
@@ -1741,16 +1846,18 @@ mod win_widget {
                 };
                 let cpu_val = if cpu_pct >= 92.0 { crit } else { primary };
                 let ram_val = if mem_pct >= 92.0 { crit } else { primary };
-                (label, primary, label, primary, label, cpu_val, ram_val)
+                let gpu_val = if gpu_pct >= 92.0 { crit } else { primary };
+                (label, primary, label, primary, label, cpu_val, ram_val, gpu_val)
             }
             WidgetColorStyle::SubtleAccent => {
-                let (rx_c, tx_c, lbl, cpu_base, ram_base, warn, crit) = if dark_theme {
+                let (rx_c, tx_c, lbl, cpu_base, ram_base, gpu_base, warn, crit) = if dark_theme {
                     (
                         (110, 231, 183),
                         (252, 211, 77),
                         (148, 163, 184),
                         (125, 211, 252),
                         (196, 181, 253),
+                        (244, 114, 182),
                         (251, 191, 36),
                         (248, 113, 113),
                     )
@@ -1761,40 +1868,40 @@ mod win_widget {
                         (100, 116, 139),
                         (3, 105, 161),
                         (109, 40, 217),
+                        (219, 39, 119),
                         (217, 119, 6),
                         (220, 38, 38),
                     )
                 };
-                let cpu_val = if cpu_pct >= 88.0 {
-                    crit
-                } else if cpu_pct >= 72.0 {
-                    warn
-                } else {
-                    cpu_base
+                let pick = |pct: f32, base: (u8, u8, u8)| {
+                    if pct >= 88.0 {
+                        crit
+                    } else if pct >= 72.0 {
+                        warn
+                    } else {
+                        base
+                    }
                 };
-                let ram_val = if mem_pct >= 88.0 {
-                    crit
-                } else if mem_pct >= 72.0 {
-                    warn
-                } else {
-                    ram_base
-                };
-                (rx_c, rx_c, tx_c, tx_c, lbl, cpu_val, ram_val)
+                (
+                    rx_c,
+                    rx_c,
+                    tx_c,
+                    tx_c,
+                    lbl,
+                    pick(cpu_pct, cpu_base),
+                    pick(mem_pct, ram_base),
+                    pick(gpu_pct, gpu_base),
+                )
             }
             WidgetColorStyle::OledBlack => {
-                let cpu_val = if cpu_pct >= 88.0 {
-                    (248, 113, 113)
-                } else if cpu_pct >= 72.0 {
-                    (251, 191, 36)
-                } else {
-                    (56, 189, 248)
-                };
-                let ram_val = if mem_pct >= 88.0 {
-                    (248, 113, 113)
-                } else if mem_pct >= 72.0 {
-                    (251, 191, 36)
-                } else {
-                    (192, 132, 252)
+                let pick = |pct: f32, base: (u8, u8, u8)| {
+                    if pct >= 88.0 {
+                        (248, 113, 113)
+                    } else if pct >= 72.0 {
+                        (251, 191, 36)
+                    } else {
+                        base
+                    }
                 };
                 (
                     (52, 211, 153),
@@ -1802,24 +1909,20 @@ mod win_widget {
                     (251, 191, 36),
                     (255, 255, 255),
                     (156, 168, 186),
-                    cpu_val,
-                    ram_val,
+                    pick(cpu_pct, (56, 189, 248)),
+                    pick(mem_pct, (192, 132, 252)),
+                    pick(gpu_pct, (244, 114, 182)),
                 )
             }
             WidgetColorStyle::OceanBreeze => {
-                let cpu_val = if cpu_pct >= 88.0 {
-                    (248, 113, 113)
-                } else if cpu_pct >= 72.0 {
-                    (253, 224, 71)
-                } else {
-                    (103, 232, 249)
-                };
-                let ram_val = if mem_pct >= 88.0 {
-                    (248, 113, 113)
-                } else if mem_pct >= 72.0 {
-                    (253, 224, 71)
-                } else {
-                    (165, 243, 252)
+                let pick = |pct: f32, base: (u8, u8, u8)| {
+                    if pct >= 88.0 {
+                        (248, 113, 113)
+                    } else if pct >= 72.0 {
+                        (253, 224, 71)
+                    } else {
+                        base
+                    }
                 };
                 (
                     (52, 211, 153),
@@ -1827,24 +1930,20 @@ mod win_widget {
                     (253, 224, 71),
                     (236, 254, 255),
                     (125, 211, 252),
-                    cpu_val,
-                    ram_val,
+                    pick(cpu_pct, (103, 232, 249)),
+                    pick(mem_pct, (165, 243, 252)),
+                    pick(gpu_pct, (94, 234, 212)),
                 )
             }
             WidgetColorStyle::FrostedLight => {
-                let cpu_val = if cpu_pct >= 88.0 {
-                    (220, 38, 38)
-                } else if cpu_pct >= 72.0 {
-                    (217, 119, 6)
-                } else {
-                    (2, 132, 199)
-                };
-                let ram_val = if mem_pct >= 88.0 {
-                    (220, 38, 38)
-                } else if mem_pct >= 72.0 {
-                    (217, 119, 6)
-                } else {
-                    (124, 58, 237)
+                let pick = |pct: f32, base: (u8, u8, u8)| {
+                    if pct >= 88.0 {
+                        (220, 38, 38)
+                    } else if pct >= 72.0 {
+                        (217, 119, 6)
+                    } else {
+                        base
+                    }
                 };
                 (
                     (5, 150, 105),
@@ -1852,8 +1951,9 @@ mod win_widget {
                     (217, 119, 6),
                     (15, 23, 42),
                     (71, 85, 105),
-                    cpu_val,
-                    ram_val,
+                    pick(cpu_pct, (2, 132, 199)),
+                    pick(mem_pct, (124, 58, 237)),
+                    pick(gpu_pct, (219, 39, 119)),
                 )
             }
         }

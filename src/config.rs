@@ -190,6 +190,7 @@ pub struct AppConfig {
     pub show_network: bool,
     pub show_cpu: bool,
     pub show_ram: bool,
+    pub show_gpu: bool,
     pub layout: WidgetLayout,
     pub color_style: WidgetColorStyle,
     pub dashboard_theme: DashboardTheme,
@@ -218,6 +219,7 @@ impl Default for AppConfig {
             show_network: true,
             show_cpu: false,
             show_ram: false,
+            show_gpu: false,
             layout: WidgetLayout::CompactTwoLine,
             color_style: WidgetColorStyle::CleanMonochrome,
             dashboard_theme: DashboardTheme::ObsidianDark,
@@ -261,7 +263,7 @@ impl AppConfig {
             let trimmed = suppressed.trim().to_string();
             self.suppressed_update_version = (!trimmed.is_empty()).then_some(trimmed);
         }
-        if !self.show_network && !self.show_cpu && !self.show_ram {
+        if !self.show_network && !self.show_cpu && !self.show_ram && !self.show_gpu {
             self.show_network = true;
         }
         self
@@ -773,6 +775,7 @@ mod tests {
         assert!(cfg.show_network);
         assert!(!cfg.show_cpu);
         assert!(!cfg.show_ram);
+        assert!(!cfg.show_gpu);
         assert_eq!(cfg.layout, WidgetLayout::CompactTwoLine);
         assert_eq!(cfg.color_style, WidgetColorStyle::CleanMonochrome);
         assert_eq!(cfg.dashboard_theme, DashboardTheme::ObsidianDark);
@@ -798,6 +801,7 @@ mod tests {
             show_network: false,
             show_cpu: false,
             show_ram: false,
+            show_gpu: false,
             font_size_px: 30,
             background_opacity: 200,
             daily_budget_gb: 5000,
@@ -827,6 +831,7 @@ mod tests {
             show_network: true,
             show_cpu: true,
             show_ram: true,
+            show_gpu: true,
             layout: WidgetLayout::SingleLine,
             color_style: WidgetColorStyle::OceanBreeze,
             dashboard_theme: DashboardTheme::DaylightLight,
@@ -863,6 +868,7 @@ mod tests {
         assert_eq!(legacy_loaded.color_style, WidgetColorStyle::CleanMonochrome);
         assert_eq!(legacy_loaded.dashboard_theme, DashboardTheme::ObsidianDark);
         assert!(!legacy_loaded.exact_app_tracking);
+        assert!(!legacy_loaded.show_gpu);
         assert!(!legacy_loaded.show_prerelease_updates);
         assert_eq!(legacy_loaded.suppressed_update_version, None);
 

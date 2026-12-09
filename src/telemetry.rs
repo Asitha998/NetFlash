@@ -21,6 +21,8 @@ pub struct TelemetrySample {
     pub tx_bps: u64,
     pub cpu_pct: f32,
     pub mem_pct: f32,
+    #[serde(default)]
+    pub gpu_pct: f32,
     pub mem_used_bytes: u64,
     pub mem_total_bytes: u64,
 }
@@ -34,6 +36,8 @@ pub struct SessionStats {
     pub avg_tx_bps: u64,
     pub peak_cpu_pct: f32,
     pub peak_mem_pct: f32,
+    #[serde(default)]
+    pub peak_gpu_pct: f32,
 }
 
 /// Read-only snapshot of an individual network interface sent to the dashboard.
@@ -118,6 +122,7 @@ impl SampleRingBuffer {
                 tx_bps: (last.tx_bps * (n - 1) + sample.tx_bps) / n,
                 cpu_pct: (last.cpu_pct * prev_w + sample.cpu_pct) / nf,
                 mem_pct: (last.mem_pct * prev_w + sample.mem_pct) / nf,
+                gpu_pct: (last.gpu_pct * prev_w + sample.gpu_pct) / nf,
                 mem_used_bytes: sample.mem_used_bytes,
                 mem_total_bytes: sample.mem_total_bytes,
             };
@@ -145,6 +150,7 @@ impl SampleRingBuffer {
                     tx_bps: 0,
                     cpu_pct: 0.0,
                     mem_pct: 0.0,
+                    gpu_pct: 0.0,
                     mem_used_bytes: 0,
                     mem_total_bytes: sample.mem_total_bytes,
                 });
@@ -206,6 +212,7 @@ impl SampleRingBuffer {
         let mut peak_tx: u64 = 0;
         let mut peak_cpu: f32 = 0.0;
         let mut peak_mem: f32 = 0.0;
+        let mut peak_gpu: f32 = 0.0;
 
         let start = if self.len < RING_CAPACITY {
             0
@@ -220,6 +227,7 @@ impl SampleRingBuffer {
             peak_tx = peak_tx.max(sample.tx_bps);
             peak_cpu = peak_cpu.max(sample.cpu_pct);
             peak_mem = peak_mem.max(sample.mem_pct);
+            peak_gpu = peak_gpu.max(sample.gpu_pct);
         }
 
         let count = self.len as u128;
@@ -230,6 +238,7 @@ impl SampleRingBuffer {
             avg_tx_bps: (sum_tx / count) as u64,
             peak_cpu_pct: peak_cpu,
             peak_mem_pct: peak_mem,
+            peak_gpu_pct: peak_gpu,
         }
     }
 }
@@ -282,6 +291,8 @@ impl Default for AdapterSlot {
 pub struct TelemetryCollector {
     adapters: Box<[AdapterSlot; MAX_ADAPTERS]>,
     prev_cpu_times: Option<(u64, u64, u64)>,
+    gpu_monitor: Option<GpuMonitor>,
+    gpu_init_failed: bool,
     last_sample_instant: Option<Instant>,
     started_at: Instant,
     pub ring: SampleRingBuffer,
@@ -307,6 +318,8 @@ impl TelemetryCollector {
         Self {
             adapters,
             prev_cpu_times: None,
+            gpu_monitor: None,
+            gpu_init_failed: false,
             last_sample_instant: None,
             started_at: now,
             ring: SampleRingBuffer::new(),
@@ -325,7 +338,7 @@ impl TelemetryCollector {
     }
 
     /// Executes one polling tick with zero heap allocations in steady state.
-    pub fn poll(&mut self, selected_adapter: Option<&str>) -> TelemetrySample {
+    pub fn poll(&mut self, selected_adapter: Option<&str>, poll_gpu: bool) -> TelemetrySample {
         let now = Instant::now();
         let elapsed_secs = self
             .last_sample_instant
@@ -337,6 +350,19 @@ impl TelemetryCollector {
             self.poll_network(elapsed_secs, selected_adapter);
         let cpu_pct = self.poll_cpu();
         let (mem_pct, mem_used_bytes, mem_total_bytes) = poll_memory();
+        let gpu_pct = if poll_gpu {
+            if self.gpu_monitor.is_none() && !self.gpu_init_failed {
+                match GpuMonitor::new() {
+                    Some(mon) => self.gpu_monitor = Some(mon),
+                    None => self.gpu_init_failed = true,
+                }
+            }
+            self.gpu_monitor.as_mut().map_or(0.0, GpuMonitor::poll)
+        } else {
+            self.gpu_monitor = None;
+            self.gpu_init_failed = false;
+            0.0
+        };
 
         let sample = TelemetrySample {
             timestamp_unix: current_unix_secs(),
@@ -344,6 +370,7 @@ impl TelemetryCollector {
             tx_bps,
             cpu_pct,
             mem_pct,
+            gpu_pct,
             mem_used_bytes,
             mem_total_bytes,
         };
@@ -674,6 +701,320 @@ fn poll_memory() -> (f32, u64, u64) {
 #[cfg(not(windows))]
 fn poll_memory() -> (f32, u64, u64) {
     (0.0, 0, 0)
+}
+
+const MAX_GPU_ENGINES: usize = 32;
+
+#[cfg(windows)]
+fn extract_gpu_engine_key_u16(name: &[u16]) -> &[u16] {
+    if name.len() > 4
+        && name[0] == b'p' as u16
+        && name[1] == b'i' as u16
+        && name[2] == b'd' as u16
+        && name[3] == b'_' as u16
+    {
+        if let Some(rel) = name[4..].iter().position(|&ch| ch == b'_' as u16) {
+            let start = 4 + rel + 1;
+            if start < name.len() {
+                return &name[start..];
+            }
+        }
+    }
+    name
+}
+
+fn extract_gpu_engine_key_str(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("pid_") {
+        if let Some((_, suffix)) = rest.split_once('_') {
+            if !suffix.is_empty() {
+                return suffix;
+            }
+        }
+    }
+    name
+}
+
+/// Sums per-PID utilization across each GPU engine and returns the highest engine percentage,
+/// matching Windows Task Manager GPU engine aggregation.
+pub fn aggregate_gpu_engine_samples(samples: &[(&str, f64)]) -> f32 {
+    let mut keys = [""; MAX_GPU_ENGINES];
+    let mut totals = [0.0_f64; MAX_GPU_ENGINES];
+    let mut count = 0_usize;
+
+    for &(raw_name, val) in samples {
+        if !val.is_finite() || val < 0.0 {
+            continue;
+        }
+        let key = extract_gpu_engine_key_str(raw_name);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(idx) = keys[..count].iter().position(|&k| k == key) {
+            totals[idx] += val;
+        } else if count < MAX_GPU_ENGINES {
+            keys[count] = key;
+            totals[count] = val;
+            count += 1;
+        }
+    }
+
+    let mut max_pct = 0.0_f64;
+    for &tot in &totals[..count] {
+        max_pct = max_pct.max(tot.min(100.0));
+    }
+    max_pct.clamp(0.0, 100.0) as f32
+}
+
+#[cfg(windows)]
+struct GpuMonitor {
+    pdh_module: windows_sys::Win32::Foundation::HMODULE,
+    query: *mut core::ffi::c_void,
+    counter: *mut core::ffi::c_void,
+    collect_query_data: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    get_formatted_array: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        *mut u32,
+        *mut u32,
+        *mut core::ffi::c_void,
+    ) -> u32,
+    close_query: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    buf: Vec<u64>,
+}
+
+#[cfg(windows)]
+unsafe impl Send for GpuMonitor {}
+
+#[cfg(windows)]
+impl Drop for GpuMonitor {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.query.is_null() {
+                (self.close_query)(self.query);
+                self.query = core::ptr::null_mut();
+            }
+            if !self.pdh_module.is_null() {
+                windows_sys::Win32::Foundation::FreeLibrary(self.pdh_module);
+                self.pdh_module = core::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PdhFmtCounterValueDouble {
+    c_status: u32,
+    double_value: f64,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PdhFmtCounterValueItemW {
+    sz_name: *const u16,
+    fmt_value: PdhFmtCounterValueDouble,
+}
+
+#[cfg(windows)]
+impl GpuMonitor {
+    fn new() -> Option<Self> {
+        use core::ffi::c_void;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+        type PdhOpenQueryWFn = unsafe extern "system" fn(*const u16, usize, *mut *mut c_void) -> u32;
+        type PdhAddEnglishCounterWFn =
+            unsafe extern "system" fn(*mut c_void, *const u16, usize, *mut *mut c_void) -> u32;
+        type PdhCollectQueryDataFn = unsafe extern "system" fn(*mut c_void) -> u32;
+        type PdhGetFormattedCounterArrayWFn =
+            unsafe extern "system" fn(*mut c_void, u32, *mut u32, *mut u32, *mut c_void) -> u32;
+        type PdhCloseQueryFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+        const PDH_DLL_W: [u16; 8] = [
+            b'p' as u16, b'd' as u16, b'h' as u16, b'.' as u16, b'd' as u16, b'l' as u16,
+            b'l' as u16, 0,
+        ];
+        let pdh_module = unsafe { LoadLibraryW(PDH_DLL_W.as_ptr()) };
+        if pdh_module.is_null() {
+            return None;
+        }
+
+        let open_fn = unsafe { GetProcAddress(pdh_module, c"PdhOpenQueryW".as_ptr().cast()) };
+        let add_fn =
+            unsafe { GetProcAddress(pdh_module, c"PdhAddEnglishCounterW".as_ptr().cast()) };
+        let collect_fn =
+            unsafe { GetProcAddress(pdh_module, c"PdhCollectQueryData".as_ptr().cast()) };
+        let array_fn =
+            unsafe { GetProcAddress(pdh_module, c"PdhGetFormattedCounterArrayW".as_ptr().cast()) };
+        let close_fn = unsafe { GetProcAddress(pdh_module, c"PdhCloseQuery".as_ptr().cast()) };
+
+        let (Some(open_fn), Some(add_fn), Some(collect_fn), Some(array_fn), Some(close_fn)) =
+            (open_fn, add_fn, collect_fn, array_fn, close_fn)
+        else {
+            unsafe { FreeLibrary(pdh_module) };
+            return None;
+        };
+
+        let open_query: PdhOpenQueryWFn = unsafe { core::mem::transmute(open_fn) };
+        let add_counter: PdhAddEnglishCounterWFn = unsafe { core::mem::transmute(add_fn) };
+        let collect_query_data: PdhCollectQueryDataFn = unsafe { core::mem::transmute(collect_fn) };
+        let get_formatted_array: PdhGetFormattedCounterArrayWFn =
+            unsafe { core::mem::transmute(array_fn) };
+        let close_query: PdhCloseQueryFn = unsafe { core::mem::transmute(close_fn) };
+
+        let mut query: *mut c_void = core::ptr::null_mut();
+        if unsafe { open_query(core::ptr::null(), 0, &mut query) } != 0 || query.is_null() {
+            unsafe { FreeLibrary(pdh_module) };
+            return None;
+        }
+
+        let counter_path_w: Vec<u16> = "\\GPU Engine(*)\\Utilization Percentage\0"
+            .encode_utf16()
+            .collect();
+        let mut counter: *mut c_void = core::ptr::null_mut();
+        if unsafe { add_counter(query, counter_path_w.as_ptr(), 0, &mut counter) } != 0
+            || counter.is_null()
+        {
+            unsafe {
+                close_query(query);
+                FreeLibrary(pdh_module);
+            }
+            return None;
+        }
+
+        // Prime first snapshot so the next tick computes valid rate utilization immediately.
+        let _ = unsafe { collect_query_data(query) };
+
+        Some(Self {
+            pdh_module,
+            query,
+            counter,
+            collect_query_data,
+            get_formatted_array,
+            close_query,
+            buf: vec![0_u64; 1024],
+        })
+    }
+
+    fn poll(&mut self) -> f32 {
+        const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+        const PDH_MORE_DATA: u32 = 0x8000_07D2;
+        const PDH_CSTATUS_VALID_DATA: u32 = 0;
+        const PDH_CSTATUS_NEW_DATA: u32 = 1;
+        const MAX_U64_WORDS: usize = 65_536;
+
+        if self.query.is_null() || self.counter.is_null() {
+            return 0.0;
+        }
+        if unsafe { (self.collect_query_data)(self.query) } != 0 {
+            return 0.0;
+        }
+
+        let mut item_count: u32 = 0;
+        let mut byte_len = (self.buf.len() * core::mem::size_of::<u64>()) as u32;
+        let mut status = unsafe {
+            (self.get_formatted_array)(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut byte_len,
+                &mut item_count,
+                self.buf.as_mut_ptr().cast(),
+            )
+        };
+
+        if status == PDH_MORE_DATA {
+            let needed_words = (byte_len as usize).div_ceil(8).clamp(self.buf.len(), MAX_U64_WORDS);
+            if needed_words > self.buf.len() {
+                self.buf.resize(needed_words, 0);
+            }
+            byte_len = (self.buf.len() * core::mem::size_of::<u64>()) as u32;
+            item_count = 0;
+            status = unsafe {
+                (self.get_formatted_array)(
+                    self.counter,
+                    PDH_FMT_DOUBLE,
+                    &mut byte_len,
+                    &mut item_count,
+                    self.buf.as_mut_ptr().cast(),
+                )
+            };
+        }
+
+        if status != 0 || item_count == 0 {
+            return 0.0;
+        }
+
+        let max_items_fit =
+            (self.buf.len() * 8) / core::mem::size_of::<PdhFmtCounterValueItemW>();
+        let valid_items = (item_count as usize).min(max_items_fit);
+        let items = unsafe {
+            core::slice::from_raw_parts(
+                self.buf.as_ptr().cast::<PdhFmtCounterValueItemW>(),
+                valid_items,
+            )
+        };
+
+        let mut keys: [&[u16]; MAX_GPU_ENGINES] = [&[]; MAX_GPU_ENGINES];
+        let mut totals = [0.0_f64; MAX_GPU_ENGINES];
+        let mut engine_count = 0_usize;
+
+        for item in items {
+            if item.fmt_value.c_status != PDH_CSTATUS_VALID_DATA
+                && item.fmt_value.c_status != PDH_CSTATUS_NEW_DATA
+            {
+                continue;
+            }
+            let val = item.fmt_value.double_value;
+            if !val.is_finite() || val < 0.0 || item.sz_name.is_null() {
+                continue;
+            }
+
+            let mut name_len = 0_usize;
+            unsafe {
+                while name_len < 260 && *item.sz_name.add(name_len) != 0 {
+                    name_len += 1;
+                }
+            }
+            if name_len == 0 {
+                continue;
+            }
+            let raw_name = unsafe { core::slice::from_raw_parts(item.sz_name, name_len) };
+            let key = extract_gpu_engine_key_u16(raw_name);
+            if key.is_empty() {
+                continue;
+            }
+
+            if let Some(idx) = keys[..engine_count].iter().position(|&k| k == key) {
+                totals[idx] += val;
+            } else if engine_count < MAX_GPU_ENGINES {
+                keys[engine_count] = key;
+                totals[engine_count] = val;
+                engine_count += 1;
+            }
+        }
+
+        let mut max_pct = 0.0_f64;
+        for &tot in &totals[..engine_count] {
+            max_pct = max_pct.max(tot.min(100.0));
+        }
+        max_pct.clamp(0.0, 100.0) as f32
+    }
+}
+
+#[cfg(not(windows))]
+struct GpuMonitor;
+
+#[cfg(not(windows))]
+impl GpuMonitor {
+    fn new() -> Option<Self> {
+        Some(Self)
+    }
+
+    fn poll(&mut self) -> f32 {
+        0.0
+    }
 }
 
 #[cfg(windows)]
@@ -1297,6 +1638,7 @@ mod tests {
                 tx_bps: i * 5,
                 cpu_pct: 25.0,
                 mem_pct: 50.0,
+                gpu_pct: 0.0,
                 mem_used_bytes: 1024,
                 mem_total_bytes: 2048,
             });
@@ -1365,6 +1707,7 @@ mod tests {
                 tx_bps: 50,
                 cpu_pct: 20.0,
                 mem_pct: 40.0,
+                gpu_pct: 0.0,
                 mem_used_bytes: 100,
                 mem_total_bytes: 200,
             });
@@ -1438,5 +1781,37 @@ mod tests {
         assert_eq!(rolled_rec.max_tx_bps, 12);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_engine_aggregation_sums_pids_per_engine_and_takes_max() {
+        let samples = [
+            (
+                "pid_100_luid_0x00000000_0x0001_phys_0_eng_0_engtype_3D",
+                22.5,
+            ),
+            (
+                "pid_200_luid_0x00000000_0x0001_phys_0_eng_0_engtype_3D",
+                17.5,
+            ),
+            (
+                "pid_100_luid_0x00000000_0x0001_phys_0_eng_2_engtype_VideoDecode",
+                14.0,
+            ),
+            (
+                "pid_300_luid_0x00000000_0x0001_phys_0_eng_1_engtype_Copy",
+                -5.0,
+            ),
+        ];
+        // Engine 3D = 22.5 + 17.5 = 40.0; VideoDecode = 14.0; max = 40.0
+        let total = aggregate_gpu_engine_samples(&samples);
+        assert!((total - 40.0).abs() < 0.01);
+
+        // Engine totals above 100% clamp to 100.0
+        let clamped = aggregate_gpu_engine_samples(&[
+            ("pid_1_luid_a_eng_0_engtype_3D", 70.0),
+            ("pid_2_luid_a_eng_0_engtype_3D", 55.0),
+        ]);
+        assert!((clamped - 100.0).abs() < 0.01);
     }
 }
